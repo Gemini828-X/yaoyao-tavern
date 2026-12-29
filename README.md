@@ -35,7 +35,7 @@ docker run -p 8765:8765 yaoyao-tavern
 ## 第一期功能
 
 - 聊天界面，手机可用；历史保存在浏览器 localStorage
-- 内置两张示例卡：极致S妈妈、极致M妈妈（`examples/cards/`）
+- 内置三张示例卡：极致S妈妈、极致M妈妈、酒馆老板娘（`examples/cards/`）
 - 导入预设 JSON：解析 `prompts` / `prompt_order` / 条目开关 / 参数，界面可逐条勾选
 - 导入世界书 JSON：主键 / 次级键（selective）/ 常驻 / order / token 预算雏形，关键词触发
 - 导入角色卡 JSON 与 PNG：PNG 解析 `chara`（V2）/ `ccv3`（V3）文本块，卡内嵌世界书自动启用
@@ -55,6 +55,10 @@ npm test
 ```bash
 PRESET_SAMPLE=/path/to/your-preset.json npm test
 ```
+
+## 文档
+
+- [测试清单](docs/testing-checklist.md)：自动测试与手动冒烟步骤
 
 ## 目录
 

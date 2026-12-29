@@ -259,7 +259,7 @@ function buildMessages(history = state.history) {
 }
 
 async function loadBuiltin() {
-  for (const path of ['/examples/cards/s-mama.json', '/examples/cards/m-mama.json']) {
+  for (const path of ['/examples/cards/s-mama.json', '/examples/cards/m-mama.json', '/examples/cards/tavern-keeper.json']) {
     const json = await (await fetch(path)).json();
     state.cards.push(parseCharacterCard(json));
   }
