@@ -10,6 +10,9 @@ import {
   parseModelList, mergeModelOptions,
   createBranch, forkBranch, deleteBranch, loadBranches, saveBranches,
   updateCard, movePresetEntry, updatePresetEntry, exportPreset,
+  detectImportKind, formatTokenBreakdown,
+  loadQuickReplies, saveQuickReplies, createQuickReply, upsertQuickReply, removeQuickReply,
+  exportChatJson, exportChatMarkdown,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -25,6 +28,8 @@ const state = {
   models: [],
   branches: [],
   activeBranchId: null,
+  quickReplies: [],
+  lastBreakdown: null,
   busy: false,
 };
 
@@ -249,6 +254,7 @@ function buildMessages(history = state.history) {
     vars: state.vars,
   });
   persistVars();
+  state.lastBreakdown = assembled.breakdown;
   return assembled.messages;
 }
 
@@ -342,23 +348,17 @@ $('cardSelect').addEventListener('change', e => {
 $('restartBtn').addEventListener('click', restart);
 $('settingsBtn').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
 
-$('presetFile').addEventListener('change', async e => {
-  const file = e.target.files[0]; if (!file) return;
-  state.preset = parsePreset(await readJsonFile(file));
+function applyPreset(json) {
+  state.preset = parsePreset(json);
   renderPresetEntries();
-  alert(`预设导入完成：${state.preset.entries.length} 条`);
-});
-$('worldFile').addEventListener('change', async e => {
-  const file = e.target.files[0]; if (!file) return;
-  state.world = parseWorldBook(await readJsonFile(file));
+  return `预设导入完成：${state.preset.entries.length} 条`;
+}
+function applyWorld(json) {
+  state.world = parseWorldBook(json);
   renderWorldEditor();
-  alert(`世界书导入完成：${state.world.entries.length} 条`);
-});
-$('cardFile').addEventListener('change', async e => {
-  const file = e.target.files[0]; if (!file) return;
-  const card = file.name.toLowerCase().endsWith('.png')
-    ? parsePngCard(new Uint8Array(await file.arrayBuffer()))
-    : parseCharacterCard(await readJsonFile(file));
+  return `世界书导入完成：${state.world.entries.length} 条`;
+}
+function applyCard(card) {
   state.cards.push(card);
   const opt = document.createElement('option');
   opt.value = state.cards.length - 1; opt.textContent = card.name;
@@ -371,6 +371,29 @@ $('cardFile').addEventListener('change', async e => {
   renderSummaryStatus();
   fillCardEditor();
   ensureBranches();
+  return `角色卡导入完成：${card.name}`;
+}
+function applyRegex(json) {
+  state.regexScripts = parseRegexScripts(json);
+  persistRegexScripts();
+  renderRegexList();
+  render();
+  return `正则脚本导入完成：${state.regexScripts.length} 条（只应用 AI 输出档）`;
+}
+$('presetFile').addEventListener('change', async e => {
+  const file = e.target.files[0]; if (!file) return;
+  alert(applyPreset(await readJsonFile(file)));
+});
+$('worldFile').addEventListener('change', async e => {
+  const file = e.target.files[0]; if (!file) return;
+  alert(applyWorld(await readJsonFile(file)));
+});
+$('cardFile').addEventListener('change', async e => {
+  const file = e.target.files[0]; if (!file) return;
+  const card = file.name.toLowerCase().endsWith('.png')
+    ? parsePngCard(new Uint8Array(await file.arrayBuffer()))
+    : parseCharacterCard(await readJsonFile(file));
+  alert(applyCard(card));
 });
 
 $('cfgSave').addEventListener('click', async () => {
@@ -392,7 +415,7 @@ $('cfgSave').addEventListener('click', async () => {
 $('previewBtn').addEventListener('click', () => {
   const pre = $('preview');
   pre.hidden = !pre.hidden;
-  if (!pre.hidden) pre.textContent = previewPrompt(buildMessages());
+  if (!pre.hidden) { const msgs = buildMessages(); pre.textContent = formatTokenBreakdown(state.lastBreakdown) + '\n\n' + previewPrompt(msgs); }
 });
 
 // Stream one reply; onDelta receives each text piece as it arrives.
@@ -500,7 +523,7 @@ $('exportCardBtn')?.addEventListener('click', () => {
 // ---------- World book editor ----------
 function refreshPreviewIfOpen() {
   const pre = $('preview');
-  if (pre && !pre.hidden) pre.textContent = previewPrompt(buildMessages());
+  if (pre && !pre.hidden) { const msgs = buildMessages(); pre.textContent = formatTokenBreakdown(state.lastBreakdown) + '\n\n' + previewPrompt(msgs); }
 }
 
 function renderWorldEditor() {
@@ -630,11 +653,7 @@ function renderRegexList() {
 
 $('regexFile')?.addEventListener('change', async e => {
   const file = e.target.files[0]; if (!file) return;
-  state.regexScripts = parseRegexScripts(await readJsonFile(file));
-  persistRegexScripts();
-  renderRegexList();
-  render();
-  alert(`正则脚本导入完成：${state.regexScripts.length} 条（只应用 AI 输出档）`);
+  alert(applyRegex(await readJsonFile(file)));
 });
 $('regexToggle')?.addEventListener('change', () => { persistRegexScripts(); render(); });
 
@@ -766,6 +785,152 @@ $('cardSaveBtn')?.addEventListener('click', () => {
 $('exportPresetBtn')?.addEventListener('click', () => {
   if (!state.preset) return;
   downloadJson('preset.json', exportPreset(state.preset));
+});
+
+
+// ---------- Drag-drop import (auto-detect kind) ----------
+async function importDroppedFile(file) {
+  if (/\.png$/i.test(file.name)) {
+    return applyCard(parsePngCard(new Uint8Array(await file.arrayBuffer())));
+  }
+  const json = await readJsonFile(file);
+  const kind = detectImportKind(json, file.name);
+  if (kind === 'preset') return applyPreset(json);
+  if (kind === 'worldbook') return applyWorld(json);
+  if (kind === 'card') return applyCard(parseCharacterCard(json));
+  if (kind === 'regex') return applyRegex(json);
+  throw new Error('识别不了这个文件（不是预设/世界书/角色卡/正则脚本）');
+}
+
+let dragDepth = 0;
+window.addEventListener('dragenter', e => {
+  if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+  e.preventDefault();
+  dragDepth++;
+  $('dropOverlay').hidden = false;
+});
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $('dropOverlay').hidden = true;
+});
+window.addEventListener('drop', async e => {
+  e.preventDefault();
+  dragDepth = 0;
+  $('dropOverlay').hidden = true;
+  const files = [...(e.dataTransfer?.files || [])];
+  if (!files.length) return;
+  const results = [];
+  for (const file of files) {
+    try { results.push(`${file.name}：${await importDroppedFile(file)}`); }
+    catch (err) { results.push(`${file.name}：导入失败 ${err.message}`); }
+  }
+  $('importStatus').textContent = results.join('；');
+  refreshPreviewIfOpen();
+});
+
+// ---------- Quick replies ----------
+function persistQuickReplies() {
+  state.quickReplies = saveQuickReplies(localStorage, state.quickReplies);
+  renderQuickReplies();
+  renderQuickEditor();
+}
+
+function renderQuickReplies() {
+  const bar = $('quickReplies');
+  if (!bar) return;
+  bar.innerHTML = '';
+  state.quickReplies.forEach(item => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = item.label;
+    btn.title = item.mode === 'fill' ? `填入：${item.text}` : `发送：${item.text}`;
+    btn.addEventListener('click', () => {
+      if (state.busy) return;
+      if (item.mode === 'fill') {
+        $('input').value = item.text;
+        $('input').focus();
+      } else {
+        $('input').value = item.text;
+        $('composer').requestSubmit();
+      }
+    });
+    bar.append(btn);
+  });
+}
+
+function renderQuickEditor() {
+  const box = $('quickEditor');
+  if (!box) return;
+  box.innerHTML = '';
+  state.quickReplies.forEach(item => {
+    const row = document.createElement('div');
+    const label = document.createElement('input');
+    label.value = item.label; label.placeholder = '按钮名'; label.setAttribute('aria-label', '按钮名');
+    const text = document.createElement('input');
+    text.value = item.text; text.placeholder = '常用句'; text.setAttribute('aria-label', '常用句');
+    const mode = document.createElement('select');
+    mode.setAttribute('aria-label', '点击动作');
+    for (const [value, name] of [['send', '点击发送'], ['fill', '填入输入框']]) {
+      const opt = document.createElement('option');
+      opt.value = value; opt.textContent = name;
+      mode.append(opt);
+    }
+    mode.value = item.mode;
+    const apply = () => {
+      state.quickReplies = upsertQuickReply(state.quickReplies, {
+        id: item.id, label: label.value, text: text.value, mode: mode.value,
+      });
+      persistQuickReplies();
+    };
+    label.addEventListener('change', apply);
+    text.addEventListener('change', apply);
+    mode.addEventListener('change', apply);
+    const del = document.createElement('button');
+    del.type = 'button'; del.textContent = '删除';
+    del.addEventListener('click', () => {
+      state.quickReplies = removeQuickReply(state.quickReplies, item.id);
+      persistQuickReplies();
+    });
+    row.append(label, text, mode, del);
+    box.append(row);
+  });
+}
+
+$('quickAddBtn')?.addEventListener('click', () => {
+  state.quickReplies = upsertQuickReply(state.quickReplies, createQuickReply());
+  persistQuickReplies();
+});
+state.quickReplies = loadQuickReplies(localStorage);
+renderQuickReplies();
+renderQuickEditor();
+
+// ---------- Chat export (current branch) ----------
+function downloadText(filename, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+function currentChatExport() {
+  syncActiveBranch();
+  return {
+    cardName: state.card?.name || '',
+    branchName: activeBranch()?.name || '主线',
+    history: state.history,
+    summary: state.summary,
+    vars: state.vars,
+  };
+}
+
+$('exportChatJsonBtn')?.addEventListener('click', () => {
+  const data = exportChatJson(currentChatExport());
+  downloadText(`${data.cardName}-${data.branchName}.chat.json`, JSON.stringify(data, null, 2), 'application/json');
+});
+$('exportChatMdBtn')?.addEventListener('click', () => {
+  const data = currentChatExport();
+  downloadText(`${data.cardName}-${data.branchName}.chat.md`, exportChatMarkdown(data), 'text/markdown');
 });
 
 loadBuiltin();

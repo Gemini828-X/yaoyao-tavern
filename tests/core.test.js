@@ -6,6 +6,9 @@ import {
   triggerWorldBook, processMacros, assemblePrompt,
   createBranch, forkBranch, deleteBranch, loadBranches, saveBranches,
   updateCard, movePresetEntry, updatePresetEntry, exportPreset,
+  detectImportKind, tokenBreakdown, formatTokenBreakdown,
+  loadQuickReplies, saveQuickReplies, createQuickReply, upsertQuickReply, removeQuickReply,
+  exportChatJson, exportChatMarkdown,
 } from '../public/core.js';
 import { createServer } from '../src/server.js';
 
@@ -573,4 +576,83 @@ test('preset editor: 上下移边界、开关内容编辑、导出往返', () =>
   assert.deepEqual(round.entries.map(e => e.enabled), edited.map(e => e.enabled));
   assert.equal(round.entries[0].content, '新内容');
   assert.equal(round.params.temperature, preset.params.temperature);
+});
+
+test('drag-drop detect: 预设/世界书/角色卡/正则/PNG 自动识别', () => {
+  assert.equal(detectImportKind(readJson('../examples/preset.json'), 'p.json'), 'preset');
+  assert.equal(detectImportKind(readJson('../examples/worldbook.json'), 'w.json'), 'worldbook');
+  assert.equal(detectImportKind(readJson('../examples/cards/s-mama.json'), 'c.json'), 'card');
+  assert.equal(detectImportKind({ spec: 'chara_card_v2', data: { name: 'x' } }), 'card');
+  assert.equal(detectImportKind({ name: 'x', first_mes: 'hi' }), 'card');
+  assert.equal(detectImportKind([{ findRegex: 'a', replaceString: 'b' }]), 'regex');
+  assert.equal(detectImportKind({ scripts: [{ findRegex: 'a' }] }), 'regex');
+  assert.equal(detectImportKind({ entries: { 0: { key: ['妈妈'], content: 'x' } } }), 'worldbook');
+  assert.equal(detectImportKind(null, 'card.png'), 'png-card');
+  assert.equal(detectImportKind({ hello: 1 }), null);
+  assert.equal(detectImportKind('nope'), null);
+});
+
+test('token breakdown: 拼装各部分占比合计 100 左右，预览文本带合计', () => {
+  const card = parseCharacterCard(readJson('../examples/cards/s-mama.json'));
+  const preset = parsePreset(readJson('../examples/preset.json'));
+  const world = parseWorldBook(readJson('../examples/worldbook.json'));
+  const { messages, breakdown } = assemblePrompt({
+    preset, card,
+    worldEntries: triggerWorldBook(world.entries, '妈妈，骚到底'),
+    history: [{ role: 'user', content: '妈妈，我回来了' }],
+    summary: '前情一段',
+  });
+  assert.ok(messages.length >= 3);
+  const labels = breakdown.parts.map(p => p.label);
+  for (const label of ['角色卡', '世界书', '历史', '后置指令', '摘要']) assert.ok(labels.includes(label), label);
+  assert.equal(breakdown.total, breakdown.parts.reduce((n, p) => n + p.tokens, 0));
+  const pct = breakdown.parts.reduce((n, p) => n + p.percent, 0);
+  assert.ok(Math.abs(pct - 100) < 1, `pct=${pct}`);
+  assert.match(formatTokenBreakdown(breakdown), /估算 token 合计 \d+/);
+  assert.deepEqual(tokenBreakdown([]), { total: 0, parts: [] });
+});
+
+test('quick replies: 默认/增删改/持久化往返/坏数据回默认', () => {
+  const store = new Map();
+  const storage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: k => store.delete(k),
+  };
+  let list = loadQuickReplies(storage);
+  assert.ok(list.length >= 3);
+  assert.ok(list.every(x => x.label && x.text && ['send', 'fill'].includes(x.mode)));
+  const added = createQuickReply({ label: '抱抱', text: '抱抱我', mode: 'fill' });
+  list = upsertQuickReply(list, added);
+  list = upsertQuickReply(list, { ...added, text: '抱紧我', mode: 'send' });
+  assert.equal(list.find(x => x.id === added.id).text, '抱紧我');
+  assert.equal(list.filter(x => x.id === added.id).length, 1);
+  saveQuickReplies(storage, list);
+  assert.deepEqual(loadQuickReplies(storage), list);
+  list = removeQuickReply(list, added.id);
+  assert.ok(!list.some(x => x.id === added.id));
+  store.set('yaoyao-tavern-quick-replies', '{坏');
+  assert.ok(loadQuickReplies(storage).length >= 3);
+});
+
+test('chat export: JSON 带分支/版本/摘要，Markdown 按角色排版', () => {
+  const history = [
+    { role: 'assistant', content: '儿子，跪下', versions: ['儿子，跪下', '儿子，过来'], versionIndex: 0 },
+    { role: 'user', content: '妈妈，我回来了' },
+  ];
+  const json = exportChatJson({
+    cardName: '极致S妈妈', branchName: '分支1', history,
+    summary: { text: '前情', coveredCount: 2 }, vars: { mood: '冷' },
+    exportedAt: '2026-12-29T00:00:00.000Z',
+  });
+  assert.equal(json.format, 'yaoyao-tavern-chat');
+  assert.equal(json.branchName, '分支1');
+  assert.equal(json.messages[0].versions.length, 2);
+  assert.equal(json.messages[1].versions, undefined);
+  assert.equal(json.summary.coveredCount, 2);
+  const md = exportChatMarkdown({ cardName: '极致S妈妈', branchName: '分支1', history, summary: { text: '前情' } });
+  assert.match(md, /^# 极致S妈妈 · 分支1/);
+  assert.match(md, /\*\*极致S妈妈\*\*\n\n儿子，跪下/);
+  assert.match(md, /\*\*阿潇\*\*\n\n妈妈，我回来了/);
+  assert.match(md, /前情摘要：前情/);
 });

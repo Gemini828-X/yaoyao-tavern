@@ -207,35 +207,42 @@ export function assemblePrompt({
   if (!card) throw new Error('card is required');
   const ctx = { charName: card.name, userName, vars };
   const systemParts = [];
+  const segments = []; // {label, text} for token breakdown in preview
+  const seg = (label, text) => { if (text && String(text).trim()) segments.push({ label, text: String(text) }); };
 
   if (preset) {
     for (const e of preset.entries) {
       if (!e.enabled || e.marker || !e.content.trim()) continue;
-      systemParts.push(processMacros(e.content, ctx).trim());
+      const t = processMacros(e.content, ctx).trim();
+      systemParts.push(t); seg('预设', t);
     }
   }
-  if (card.systemPrompt) systemParts.push(processMacros(card.systemPrompt, ctx).trim());
+  if (card.systemPrompt) { const t = processMacros(card.systemPrompt, ctx).trim(); systemParts.push(t); seg('角色卡', t); }
   const cardParts = [
     card.description && `【角色】${card.description}`,
     card.personality && `【性格】${card.personality}`,
     card.scenario && `【场景】${card.scenario}`,
   ].filter(Boolean).map(s => processMacros(s, ctx));
-  if (cardParts.length) systemParts.push(cardParts.join('\n'));
+  if (cardParts.length) { const t = cardParts.join('\n'); systemParts.push(t); seg('角色卡', t); }
 
   if (worldEntries.length) {
-    systemParts.push('【世界书】\n' + worldEntries.map(e => processMacros(e.content, ctx).trim()).join('\n'));
+    const t = '【世界书】\n' + worldEntries.map(e => processMacros(e.content, ctx).trim()).join('\n');
+    systemParts.push(t); seg('世界书', t);
   }
   if (card.mesExample) {
-    systemParts.push('【示例对话，只学语气骨架，禁止原句照抄】\n' + processMacros(card.mesExample, ctx).trim());
+    const t = '【示例对话，只学语气骨架，禁止原句照抄】\n' + processMacros(card.mesExample, ctx).trim();
+    systemParts.push(t); seg('示例', t);
   }
 
   const messages = [];
   if (systemParts.length) messages.push({ role: 'system', content: systemParts.join('\n\n') });
   if (summary && String(summary).trim()) {
-    messages.push({ role: 'system', content: `【前情摘要】${processMacros(String(summary).trim(), ctx)}` });
+    const t = `【前情摘要】${processMacros(String(summary).trim(), ctx)}`;
+    messages.push({ role: 'system', content: t }); seg('摘要', t);
   }
   for (const m of history.slice(-historyLimit)) {
-    messages.push({ role: m.role, content: processMacros(m.content, ctx) });
+    const t = processMacros(m.content, ctx);
+    messages.push({ role: m.role, content: t }); seg('历史', t);
   }
 
   const post = [];
@@ -246,9 +253,10 @@ export function assemblePrompt({
   if (wordBand) post.push(`字数控制：每条回复${wordBand}字，一句一个意思，超了自己砍。`);
   if (SAO_LEVELS[saoLevel]) post.push(SAO_LEVELS[saoLevel]);
   post.push('后置自检：叫对人了吗？谁占上风对吗？状态四问——现在在哪、他什么姿势离我多远、碰到哪一步了、上一句刚发生了什么；从上一句末尾状态接着走，一次只推一步，他跳步就拉回当前步。结尾不发句号。');
-  messages.push({ role: 'system', content: post.join('\n') });
+  const postText = post.join('\n');
+  messages.push({ role: 'system', content: postText }); seg('后置指令', postText);
 
-  return { messages, vars };
+  return { messages, vars, breakdown: tokenBreakdown(segments) };
 }
 
 export function previewPrompt(messages) {
@@ -723,4 +731,137 @@ export function exportPreset(preset) {
       order: entries.map(e => ({ identifier: e.identifier, enabled: e.enabled !== false })),
     }],
   };
+}
+
+// ---------- Token breakdown (preview) ----------
+// segments: [{label, text}] -> merged per label with tokens + percent.
+export function tokenBreakdown(segments) {
+  const byLabel = new Map();
+  for (const s of segments || []) {
+    const tokens = estimateTokens(s?.text || '');
+    if (!tokens) continue;
+    byLabel.set(s.label, (byLabel.get(s.label) || 0) + tokens);
+  }
+  const parts = [...byLabel.entries()].map(([label, tokens]) => ({ label, tokens }));
+  const total = parts.reduce((n, p) => n + p.tokens, 0);
+  for (const p of parts) p.percent = total ? Math.round((p.tokens / total) * 1000) / 10 : 0;
+  return { total, parts };
+}
+
+export function formatTokenBreakdown(breakdown) {
+  if (!breakdown?.total) return '估算 token：0';
+  const parts = breakdown.parts.map(p => `${p.label} ${p.tokens}（${p.percent}%）`).join(' · ');
+  return `估算 token 合计 ${breakdown.total}：${parts}`;
+}
+
+// ---------- Drag-drop import detection ----------
+// Returns 'preset' | 'worldbook' | 'card' | 'regex' | 'png-card' | null.
+export function detectImportKind(json, filename = '') {
+  if (/\.png$/i.test(filename)) return 'png-card';
+  if (!json || typeof json !== 'object') return null;
+  if (Array.isArray(json)) {
+    if (json.some(x => x && typeof x === 'object' && 'findRegex' in x)) return 'regex';
+    if (json.some(x => x && typeof x === 'object' && ('key' in x || 'keys' in x) && 'content' in x)) return 'worldbook';
+    return null;
+  }
+  if (Array.isArray(json.scripts) && json.scripts.some(x => x && 'findRegex' in x)) return 'regex';
+  if (json.findRegex) return 'regex';
+  if (Array.isArray(json.prompts) && json.prompts.some(p => p && p.identifier)) return 'preset';
+  const d = json.data && typeof json.data === 'object' ? json.data : null;
+  if (/chara_card/.test(json.spec || '') || (d && (d.name || d.first_mes))) return 'card';
+  const entries = json.entries;
+  const entryList = Array.isArray(entries) ? entries
+    : (entries && typeof entries === 'object' ? Object.values(entries) : null);
+  if (entryList && entryList.some(e => e && typeof e === 'object' && 'content' in e
+      && ('key' in e || 'keys' in e || 'keysecondary' in e || 'constant' in e))) return 'worldbook';
+  if (json.name && ('first_mes' in json || 'description' in json || 'personality' in json
+      || 'mes_example' in json || 'system_prompt' in json)) return 'card';
+  if (entryList) return 'worldbook';
+  return null;
+}
+
+// ---------- Quick replies ----------
+export const DEFAULT_QUICK_REPLIES = [
+  { id: 'qr-continue', label: '继续', text: '继续', mode: 'send' },
+  { id: 'qr-sao', label: '骚到底', text: '骚到底', mode: 'send' },
+  { id: 'qr-restart', label: '重新开场', text: '重新开场，刚才的不算，按你的开场白从头来', mode: 'send' },
+  { id: 'qr-tired', label: '累了想睡', text: '我累了，想睡了', mode: 'fill' },
+];
+
+let quickReplySeq = 0;
+export function normalizeQuickReplies(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter(x => x && typeof x === 'object' && String(x.text ?? '').trim())
+    .map((x, i) => ({
+      id: String(x.id || `qr-${i}`),
+      label: String(x.label || x.text).trim().slice(0, 24) || '按钮',
+      text: String(x.text),
+      mode: x.mode === 'fill' ? 'fill' : 'send',
+    }));
+}
+
+export function createQuickReply(partial = {}) {
+  return normalizeQuickReplies([{
+    id: partial.id || `qr-${Date.now()}-${quickReplySeq++}`,
+    label: partial.label || '新按钮',
+    text: partial.text || '新常用句',
+    mode: partial.mode,
+  }])[0];
+}
+
+export function upsertQuickReply(list, item) {
+  const items = normalizeQuickReplies(list);
+  const next = normalizeQuickReplies([item])[0];
+  if (!next) return items;
+  const idx = items.findIndex(x => x.id === next.id);
+  if (idx >= 0) items[idx] = next; else items.push(next);
+  return items;
+}
+
+export function removeQuickReply(list, id) {
+  return normalizeQuickReplies(list).filter(x => x.id !== id);
+}
+
+export const QUICK_REPLIES_KEY = 'yaoyao-tavern-quick-replies';
+export function loadQuickReplies(storage) {
+  try {
+    const raw = storage?.getItem(QUICK_REPLIES_KEY);
+    if (raw) return normalizeQuickReplies(JSON.parse(raw));
+  } catch { /* corrupt -> defaults */ }
+  return normalizeQuickReplies(DEFAULT_QUICK_REPLIES);
+}
+
+export function saveQuickReplies(storage, list) {
+  const items = normalizeQuickReplies(list);
+  try { storage?.setItem(QUICK_REPLIES_KEY, JSON.stringify(items)); } catch { /* non-fatal */ }
+  return items;
+}
+
+// ---------- Chat export (current branch) ----------
+export function exportChatJson({ cardName = '', branchName = '主线', history = [], summary = null, vars = {}, exportedAt = null } = {}) {
+  return {
+    format: 'yaoyao-tavern-chat',
+    version: 1,
+    cardName, branchName,
+    exportedAt: exportedAt || new Date().toISOString(),
+    summary: summary?.text ? { text: summary.text, coveredCount: summary.coveredCount || 0 } : null,
+    vars: { ...(vars || {}) },
+    messages: (history || []).map(m => {
+      const out = { role: m.role, content: m.content };
+      if (Array.isArray(m.versions) && m.versions.length > 1) {
+        out.versions = [...m.versions];
+        out.versionIndex = m.versionIndex || 0;
+      }
+      return out;
+    }),
+  };
+}
+
+export function exportChatMarkdown({ cardName = '她', branchName = '主线', userName = '阿潇', history = [], summary = null } = {}) {
+  const lines = [`# ${cardName} · ${branchName}`, ''];
+  if (summary?.text) lines.push('> 前情摘要：' + summary.text.replace(/\n/g, ' '), '');
+  for (const m of history || []) {
+    lines.push(`**${m.role === 'user' ? userName : cardName}**`, '', String(m.content ?? ''), '');
+  }
+  return lines.join('\n').trimEnd() + '\n';
 }

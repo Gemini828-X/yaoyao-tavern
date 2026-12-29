@@ -29,6 +29,8 @@
   <span id="cfgStatus"></span>
 
   <h2>导入</h2>
+  <p>也可以把预设 / 世界书 / 角色卡 JSON 或 PNG、正则脚本直接拖进窗口，自动识别导入。</p>
+  <span id="importStatus"></span>
   <label>预设 JSON <input id="presetFile" type="file" accept=".json"></label>
   <label>世界书 JSON <input id="worldFile" type="file" accept=".json"></label>
   <label>角色卡 JSON/PNG <input id="cardFile" type="file" accept=".json,.png"></label>
@@ -38,6 +40,12 @@
 
   <h2>历史分支</h2>
   <div id="branchList"></div>
+  <button id="exportChatJsonBtn" type="button">导出当前分支聊天 JSON</button>
+  <button id="exportChatMdBtn" type="button">导出当前分支聊天 Markdown</button>
+
+  <h2>快速回复</h2>
+  <div id="quickEditor"></div>
+  <button id="quickAddBtn" type="button">新增快速回复</button>
 
   <h2>角色卡编辑</h2>
   <div id="cardEditor">
@@ -89,6 +97,9 @@
 </section>
 
 <main id="chat" aria-live="polite"></main>
+
+<div id="quickReplies" aria-label="快速回复"></div>
+<div id="dropOverlay" hidden>松手导入：预设 / 世界书 / 角色卡 / 正则脚本</div>
 
 <form id="composer">
   <label class="sr-only" for="input">消息</label>
