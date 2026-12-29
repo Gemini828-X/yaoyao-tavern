@@ -284,3 +284,89 @@ test('card export: V2 chara 结构往返', () => {
   assert.equal(roundTrip.mesExample, card.mesExample);
   assert.equal(roundTrip.characterBook.entries.length, card.characterBook.entries.length);
 });
+
+import {
+  createWorldEntry, upsertWorldEntry, removeWorldEntry, exportWorldBook,
+  varsStorageKey, loadVars, saveVars, clearVars,
+  parseRegexScripts, applyRegexScripts,
+} from '../public/core.js';
+
+test('world editor ops: 新增/编辑即时触发/删除', () => {
+  let entries = parseWorldBook(readJson('../examples/worldbook.json')).entries;
+  const before = entries.length;
+  const entry = createWorldEntry({ name: '茶馆', keys: ['茶馆'], content: '茶馆在巷口', order: 50 });
+  entries = upsertWorldEntry(entries, entry);
+  assert.equal(entries.length, before + 1);
+  assert.ok(triggerWorldBook(entries, '去茶馆坐坐').some(e => e.name === '茶馆'));
+  // Edit: disable it -> no longer triggers; re-enable with new key.
+  entries = upsertWorldEntry(entries, { ...entry, enabled: false });
+  assert.ok(!triggerWorldBook(entries, '去茶馆坐坐').some(e => e.name === '茶馆'));
+  entries = upsertWorldEntry(entries, { ...entry, keys: ['巷口'], constant: true });
+  assert.ok(triggerWorldBook(entries, '随便聊聊').some(e => e.name === '茶馆'));
+  entries = removeWorldEntry(entries, entry.id);
+  assert.equal(entries.length, before);
+  assert.ok(!triggerWorldBook(entries, '茶馆').some(e => e.name === '茶馆'));
+});
+
+test('world export: SillyTavern 格式往返不丢字段', () => {
+  const world = parseWorldBook(readJson('../examples/worldbook.json'));
+  world.entries[0].enabled = false;
+  const exported = exportWorldBook(world);
+  assert.equal(typeof exported.entries, 'object');
+  const first = exported.entries[0];
+  assert.ok(Array.isArray(first.key));
+  assert.ok(Array.isArray(first.keysecondary));
+  assert.equal(first.disable, true);
+  assert.equal(typeof first.order, 'number');
+  const back = parseWorldBook(exported);
+  assert.equal(back.entries.length, world.entries.length);
+  assert.deepEqual(back.entries.map(e => e.name), world.entries.map(e => e.name));
+  assert.deepEqual(back.entries.map(e => e.keys), world.entries.map(e => e.keys));
+  assert.deepEqual(back.entries.map(e => e.secondaryKeys), world.entries.map(e => e.secondaryKeys));
+  assert.deepEqual(back.entries.map(e => e.constant), world.entries.map(e => e.constant));
+  assert.deepEqual(back.entries.map(e => e.order), world.entries.map(e => e.order));
+  assert.equal(back.entries[0].enabled, false);
+  assert.equal(back.entries[1].enabled, world.entries[1].enabled);
+});
+
+test('vars persistence: 按卡存取、刷新恢复、重新开场清空', () => {
+  const store = new Map();
+  const storage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: k => store.delete(k),
+  };
+  const vars = {};
+  processMacros('{{setvar::mood::开心}}{{setvar::count::3}}', { vars });
+  saveVars(storage, '极致S妈妈', vars);
+  // Simulate refresh: fresh load returns the same vars, other card isolated.
+  assert.deepEqual(loadVars(storage, '极致S妈妈'), { mood: '开心', count: '3' });
+  assert.deepEqual(loadVars(storage, '极致M妈妈'), {});
+  assert.notEqual(varsStorageKey('极致S妈妈'), varsStorageKey('极致M妈妈'));
+  const cleared = clearVars(storage, '极致S妈妈');
+  assert.deepEqual(cleared, {});
+  assert.deepEqual(loadVars(storage, '极致S妈妈'), {});
+  // Corrupt storage degrades to {} instead of throwing.
+  store.set(varsStorageKey('坏卡'), '{oops');
+  assert.deepEqual(loadVars(storage, '坏卡'), {});
+});
+
+test('regex scripts: 只应用 AI 输出档、开关、捕获组与 {{match}}', () => {
+  const scripts = parseRegexScripts([
+    { id: 'a', scriptName: '去旁白', findRegex: '/\\*([^*]+)\\*/g', replaceString: '（$1）', placement: [2] },
+    { id: 'b', scriptName: '用户档忽略', findRegex: '妈妈', replaceString: '妈咪', placement: [1] },
+    { id: 'c', scriptName: '禁用', findRegex: '儿子', replaceString: '宝贝', placement: [2], disabled: true },
+    { id: 'd', scriptName: 'match 宏', findRegex: '嗯+', replaceString: '{{match}}~', placement: [1, 2] },
+    { id: 'e', scriptName: '坏正则', findRegex: '/([/', replaceString: 'x', placement: [2] },
+  ]);
+  assert.equal(scripts.length, 5);
+  const out = applyRegexScripts('*推眼镜* 儿子，妈妈在呢，嗯嗯', scripts);
+  assert.equal(out, '（推眼镜） 儿子，妈妈在呢，嗯嗯~');
+  // Toggling a script off/on via disabled flag.
+  scripts[0].disabled = true;
+  assert.ok(applyRegexScripts('*推眼镜*', scripts).includes('*推眼镜*'));
+  // {scripts:[...]} wrapper and plain (non-slash) pattern.
+  const wrapped = parseRegexScripts({ scripts: [{ findRegex: '茶', replaceString: '奶茶', placement: [2] }] });
+  assert.equal(applyRegexScripts('喝茶', wrapped), '喝奶茶');
+  assert.throws(() => parseRegexScripts(42));
+});

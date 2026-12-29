@@ -3,6 +3,9 @@ import {
   triggerWorldBook, assemblePrompt, previewPrompt,
   exportCharacterCard, createSseParser,
   makeAssistantMessage, normalizeMessage, canReroll, appendVersion, switchVersion,
+  createWorldEntry, upsertWorldEntry, removeWorldEntry, exportWorldBook,
+  loadVars, saveVars, clearVars,
+  parseRegexScripts, applyRegexScripts,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -13,8 +16,18 @@ const state = {
   world: { entries: [] },
   history: [],
   vars: {},
+  regexScripts: [],
   busy: false,
 };
+
+function persistVars() {
+  if (state.card) saveVars(localStorage, state.card.name, state.vars);
+}
+
+function displayContent(m) {
+  if (m.role !== 'assistant' || !$('regexToggle')?.checked) return m.content;
+  return applyRegexScripts(m.content, state.regexScripts);
+}
 
 function saveHistory() {
   localStorage.setItem('yaoyao-tavern-history', JSON.stringify({
@@ -33,7 +46,7 @@ function render() {
     who.className = 'who';
     who.textContent = m.role === 'user' ? '阿潇' : state.card.name;
     const body = document.createElement('div');
-    body.textContent = m.content;
+    body.textContent = displayContent(m);
     div.append(who, body);
     // Reroll + version switch only on the last assistant message.
     if (i === state.history.length - 1 && canReroll(state.history)) {
@@ -65,6 +78,7 @@ function render() {
 }
 
 function restart() {
+  state.vars = clearVars(localStorage, state.card.name);
   state.history = state.card.firstMes
     ? [makeAssistantMessage(state.card.firstMes)]
     : [];
@@ -75,7 +89,7 @@ function restart() {
 function buildMessages(history = state.history) {
   const scan = history.slice(-6).map(m => m.content).join('\n');
   const worldEntries = triggerWorldBook(state.world.entries, scan);
-  return assemblePrompt({
+  const assembled = assemblePrompt({
     preset: state.preset,
     card: state.card,
     worldEntries,
@@ -85,7 +99,9 @@ function buildMessages(history = state.history) {
     wordBand: $('wordBand').value || null,
     saoLevel: Number($('saoLevel').value),
     vars: state.vars,
-  }).messages;
+  });
+  persistVars();
+  return assembled.messages;
 }
 
 async function loadBuiltin() {
@@ -95,6 +111,7 @@ async function loadBuiltin() {
   }
   const worldJson = await (await fetch('/examples/worldbook.json')).json();
   state.world = parseWorldBook(worldJson);
+  renderWorldEditor();
   const presetJson = await (await fetch('/examples/preset.json')).json();
   state.preset = parsePreset(presetJson);
   renderPresetEntries();
@@ -107,6 +124,8 @@ async function loadBuiltin() {
     sel.append(opt);
   });
   state.card = state.cards[0];
+  state.vars = loadVars(localStorage, state.card.name);
+  loadRegexScripts();
 
   try {
     const saved = JSON.parse(localStorage.getItem('yaoyao-tavern-history') || 'null');
@@ -139,6 +158,7 @@ async function readJsonFile(file) {
 
 $('cardSelect').addEventListener('change', e => {
   state.card = state.cards[Number(e.target.value)];
+  state.vars = loadVars(localStorage, state.card.name);
   restart();
 });
 $('restartBtn').addEventListener('click', restart);
@@ -153,6 +173,7 @@ $('presetFile').addEventListener('change', async e => {
 $('worldFile').addEventListener('change', async e => {
   const file = e.target.files[0]; if (!file) return;
   state.world = parseWorldBook(await readJsonFile(file));
+  renderWorldEditor();
   alert(`世界书导入完成：${state.world.entries.length} 条`);
 });
 $('cardFile').addEventListener('change', async e => {
@@ -166,7 +187,8 @@ $('cardFile').addEventListener('change', async e => {
   $('cardSelect').append(opt);
   $('cardSelect').value = opt.value;
   state.card = card;
-  if (card.characterBook) state.world = card.characterBook;
+  if (card.characterBook) { state.world = card.characterBook; renderWorldEditor(); }
+  state.vars = loadVars(localStorage, state.card.name);
   restart();
 });
 
@@ -283,6 +305,148 @@ $('exportCardBtn')?.addEventListener('click', () => {
   a.click();
   URL.revokeObjectURL(url);
 });
+
+// ---------- World book editor ----------
+function refreshPreviewIfOpen() {
+  const pre = $('preview');
+  if (pre && !pre.hidden) pre.textContent = previewPrompt(buildMessages());
+}
+
+function renderWorldEditor() {
+  const box = $('worldEditor');
+  if (!box) return;
+  box.innerHTML = '';
+  state.world.entries.forEach(entry => {
+    const wrap = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = entry.name || '条目';
+    wrap.append(legend);
+    const field = (labelText, input) => {
+      const label = document.createElement('label');
+      label.append(document.createTextNode(labelText), input);
+      wrap.append(label);
+      return input;
+    };
+    const text = (value, apply) => {
+      const input = document.createElement('input');
+      input.value = value;
+      input.addEventListener('change', () => { apply(input.value); refreshPreviewIfOpen(); });
+      return input;
+    };
+    const check = (labelText, value, apply) => {
+      const input = document.createElement('input');
+      input.type = 'checkbox'; input.checked = !!value;
+      input.addEventListener('change', () => { apply(input.checked); refreshPreviewIfOpen(); });
+      const label = document.createElement('label');
+      label.className = 'row';
+      label.append(input, document.createTextNode(labelText));
+      wrap.append(label);
+    };
+    const patch = changes => {
+      state.world.entries = upsertWorldEntry(state.world.entries, { ...entry, ...changes });
+      Object.assign(entry, changes);
+    };
+    field('名称', text(entry.name, v => { patch({ name: v }); legend.textContent = v; }));
+    field('主键（逗号分隔）', text(entry.keys.join(','), v => patch({ keys: v.split(',').map(x => x.trim()).filter(Boolean) })));
+    field('次级键（逗号分隔）', text(entry.secondaryKeys.join(','), v => patch({ secondaryKeys: v.split(',').map(x => x.trim()).filter(Boolean) })));
+    const content = document.createElement('textarea');
+    content.rows = 3; content.value = entry.content;
+    content.addEventListener('change', () => { patch({ content: content.value }); refreshPreviewIfOpen(); });
+    field('内容', content);
+    const order = document.createElement('input');
+    order.type = 'number'; order.value = entry.order;
+    order.addEventListener('change', () => { patch({ order: Number(order.value) || 100 }); refreshPreviewIfOpen(); });
+    field('顺序 order', order);
+    check('常驻 constant', entry.constant, v => patch({ constant: v }));
+    check('次级键过滤 selective', entry.selective, v => patch({ selective: v }));
+    check('启用', entry.enabled, v => patch({ enabled: v }));
+    const del = document.createElement('button');
+    del.type = 'button'; del.textContent = '删除条目';
+    del.addEventListener('click', () => {
+      state.world.entries = removeWorldEntry(state.world.entries, entry.id);
+      renderWorldEditor();
+      refreshPreviewIfOpen();
+    });
+    wrap.append(del);
+    box.append(wrap);
+  });
+}
+
+$('worldAddBtn')?.addEventListener('click', () => {
+  state.world.entries = upsertWorldEntry(state.world.entries, createWorldEntry());
+  renderWorldEditor();
+  refreshPreviewIfOpen();
+});
+
+function downloadJson(filename, data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+$('exportWorldBtn')?.addEventListener('click', () => {
+  downloadJson(`${state.world.name || 'worldbook'}.json`, exportWorldBook(state.world));
+});
+
+// ---------- Regex scripts ----------
+function persistRegexScripts() {
+  try {
+    localStorage.setItem('yaoyao-tavern-regex', JSON.stringify({
+      scripts: state.regexScripts,
+      enabled: $('regexToggle').checked,
+    }));
+  } catch { /* non-fatal */ }
+}
+
+function loadRegexScripts() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('yaoyao-tavern-regex') || 'null');
+    if (saved?.scripts) {
+      state.regexScripts = parseRegexScripts(saved.scripts.map(s => ({
+        id: s.id, scriptName: s.name, findRegex: s.findRegex,
+        replaceString: s.replaceString, placement: s.placement, disabled: s.disabled,
+      })));
+      $('regexToggle').checked = saved.enabled !== false;
+    }
+  } catch { /* fresh */ }
+  renderRegexList();
+}
+
+function renderRegexList() {
+  const box = $('regexList');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!state.regexScripts.length) {
+    box.textContent = '暂无正则脚本。只应用 placement 含 2（AI 输出）的脚本，其余档位导入后忽略。';
+    return;
+  }
+  state.regexScripts.forEach(script => {
+    const label = document.createElement('label');
+    label.className = 'row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = !script.disabled;
+    cb.addEventListener('change', () => {
+      script.disabled = !cb.checked;
+      persistRegexScripts();
+      render();
+    });
+    const applies = script.placement.includes(2) ? 'AI输出' : `placement=${script.placement.join(',')}（忽略）`;
+    label.append(cb, document.createTextNode(`${script.name}（${applies}）`));
+    box.append(label);
+  });
+}
+
+$('regexFile')?.addEventListener('change', async e => {
+  const file = e.target.files[0]; if (!file) return;
+  state.regexScripts = parseRegexScripts(await readJsonFile(file));
+  persistRegexScripts();
+  renderRegexList();
+  render();
+  alert(`正则脚本导入完成：${state.regexScripts.length} 条（只应用 AI 输出档）`);
+});
+$('regexToggle')?.addEventListener('change', () => { persistRegexScripts(); render(); });
+
 
 fetch('/api/config').then(r => r.json()).then(cfg => {
   $('cfgBase').value = cfg.base_url || '';

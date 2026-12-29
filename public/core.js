@@ -371,3 +371,126 @@ export function switchVersion(msg, dir) {
   m.content = m.versions[next];
   return m;
 }
+
+// ---------- World book editor ops + SillyTavern export ----------
+let worldEntrySeq = 0;
+export function createWorldEntry(partial = {}) {
+  return {
+    id: partial.id ?? `entry-${Date.now()}-${worldEntrySeq++}`,
+    name: partial.name || '新条目',
+    keys: asArray(partial.keys),
+    secondaryKeys: asArray(partial.secondaryKeys),
+    selective: !!partial.selective,
+    constant: !!partial.constant,
+    content: partial.content || '',
+    order: typeof partial.order === 'number' ? partial.order : 100,
+    enabled: partial.enabled !== false,
+    probability: typeof partial.probability === 'number' ? partial.probability : 100,
+  };
+}
+
+// Insert or replace by id; returns a new array (editor state stays immutable-ish).
+export function upsertWorldEntry(entries, entry) {
+  const list = [...(entries || [])];
+  const idx = list.findIndex(e => String(e.id) === String(entry.id));
+  if (idx >= 0) list[idx] = { ...list[idx], ...entry };
+  else list.push(entry);
+  return list;
+}
+
+export function removeWorldEntry(entries, id) {
+  return (entries || []).filter(e => String(e.id) !== String(id));
+}
+
+// SillyTavern world-info format: entries keyed by uid, key/keysecondary arrays,
+// disable flag instead of enabled. parseWorldBook reads this back losslessly
+// for the fields the editor exposes.
+export function exportWorldBook(world) {
+  const entries = {};
+  (world?.entries || []).forEach((e, i) => {
+    entries[i] = {
+      uid: i,
+      key: asArray(e.keys),
+      keysecondary: asArray(e.secondaryKeys),
+      comment: e.name || `entry-${i}`,
+      content: e.content || '',
+      constant: !!e.constant,
+      selective: !!e.selective,
+      order: typeof e.order === 'number' ? e.order : 100,
+      disable: e.enabled === false,
+      probability: typeof e.probability === 'number' ? e.probability : 100,
+      position: 0,
+      depth: 4,
+      extensions: {},
+    };
+  });
+  return { name: world?.name || 'worldbook', entries, extensions: {} };
+}
+
+// ---------- Variable persistence (per character card / chat) ----------
+// storage is any localStorage-shaped object, injected for tests.
+export function varsStorageKey(cardName) {
+  return `yaoyao-tavern-vars:${cardName || 'default'}`;
+}
+
+export function loadVars(storage, cardName) {
+  try {
+    const raw = storage?.getItem(varsStorageKey(cardName));
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+export function saveVars(storage, cardName, vars) {
+  try { storage?.setItem(varsStorageKey(cardName), JSON.stringify(vars || {})); } catch { /* quota etc: non-fatal */ }
+}
+
+export function clearVars(storage, cardName) {
+  try { storage?.removeItem(varsStorageKey(cardName)); } catch { /* non-fatal */ }
+  return {};
+}
+
+// ---------- Regex scripts (SillyTavern minimal compat) ----------
+// ST placement: 1 = user input, 2 = AI output. We only apply placement 2;
+// other placements are kept on import but never applied (noted in the UI).
+export const REGEX_PLACEMENT_AI_OUTPUT = 2;
+
+export function parseRegexScripts(json) {
+  let raw = [];
+  if (Array.isArray(json)) raw = json;
+  else if (Array.isArray(json?.scripts)) raw = json.scripts;
+  else if (json && typeof json === 'object' && json.findRegex) raw = [json];
+  else throw new Error('regex scripts must be an array or {scripts:[...]}');
+  return raw.filter(s => s && typeof s === 'object').map((s, i) => ({
+    id: s.id ?? `regex-${i}`,
+    name: s.scriptName || s.name || `regex-${i}`,
+    findRegex: String(s.findRegex || ''),
+    replaceString: String(s.replaceString ?? ''),
+    placement: Array.isArray(s.placement) ? s.placement.map(Number) : [REGEX_PLACEMENT_AI_OUTPUT],
+    disabled: !!s.disabled,
+  }));
+}
+
+function compileFindRegex(findRegex) {
+  const m = /^\/(.+)\/([a-z]*)$/s.exec(findRegex);
+  if (m) {
+    const flags = m[2].includes('g') ? m[2] : m[2] + 'g';
+    return new RegExp(m[1], flags);
+  }
+  return new RegExp(findRegex, 'g');
+}
+
+// Apply enabled AI-output scripts in order. Invalid patterns are skipped,
+// never thrown into rendering. replaceString supports $1..$n, $& and {{match}}.
+export function applyRegexScripts(text, scripts, placement = REGEX_PLACEMENT_AI_OUTPUT) {
+  let out = String(text ?? '');
+  for (const s of scripts || []) {
+    if (!s || s.disabled || !s.findRegex) continue;
+    if (!Array.isArray(s.placement) || !s.placement.includes(placement)) continue;
+    let re;
+    try { re = compileFindRegex(s.findRegex); } catch { continue; }
+    const replacement = String(s.replaceString ?? '').replace(/\{\{match\}\}/gi, '$$&');
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
