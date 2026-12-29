@@ -277,6 +277,13 @@ async function rerollLast() {
   }
 }
 
+$('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('composer').requestSubmit();
+  }
+});
+
 $('composer').addEventListener('submit', async e => {
   e.preventDefault();
   if (state.busy) return;
