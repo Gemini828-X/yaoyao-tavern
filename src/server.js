@@ -41,7 +41,34 @@ function mockReply(messages) {
   return `（mock 模式）收到啦，你说的是「${text.slice(0, 60)}」。在设置里填好 base_url、api_key 和 model，我就能真调模型陪你聊`;
 }
 
-export function createServer() {
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function sseHeaders(res) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+  });
+}
+
+function sseDelta(res, content) {
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+}
+
+async function streamMock(res, messages, delayMs = 15) {
+  sseHeaders(res);
+  const chars = [...mockReply(messages)];
+  for (let i = 0; i < chars.length; i += 4) {
+    sseDelta(res, chars.slice(i, i + 4).join(''));
+    if (delayMs > 0) await sleep(delayMs);
+  }
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+// options.config lets tests inject config without touching local config.json.
+export function createServer(options = {}) {
+  const getConfig = async () => options.config ?? loadConfig();
   return httpCreateServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -49,7 +76,7 @@ export function createServer() {
       if (url.pathname === '/api/health') return sendJson(res, 200, { ok: true });
 
       if (url.pathname === '/api/config' && req.method === 'GET') {
-        const cfg = await loadConfig();
+        const cfg = await getConfig();
         return sendJson(res, 200, {
           base_url: cfg.base_url || '',
           model: cfg.model || '',
@@ -59,7 +86,7 @@ export function createServer() {
 
       if (url.pathname === '/api/config' && req.method === 'POST') {
         const body = JSON.parse(await readBody(req) || '{}');
-        const cfg = await loadConfig();
+        const cfg = await getConfig();
         if (body.base_url !== undefined) cfg.base_url = String(body.base_url).trim();
         if (body.model !== undefined) cfg.model = String(body.model).trim();
         if (body.api_key) cfg.api_key = String(body.api_key).trim();
@@ -70,8 +97,10 @@ export function createServer() {
       if (url.pathname === '/api/chat' && req.method === 'POST') {
         const body = JSON.parse(await readBody(req) || '{}');
         const messages = Array.isArray(body.messages) ? body.messages : [];
-        const cfg = await loadConfig();
+        const cfg = await getConfig();
+        const wantStream = body.stream === true;
         if (body.mock || !cfg.api_key || !cfg.base_url || !cfg.model) {
+          if (wantStream) return streamMock(res, messages, body.mockDelayMs ?? 15);
           return sendJson(res, 200, { content: mockReply(messages), mock: true });
         }
         const base = cfg.base_url.replace(/\/+$/, '');
@@ -86,12 +115,22 @@ export function createServer() {
             messages,
             temperature: body.temperature ?? 1,
             max_tokens: body.max_tokens ?? 1024,
+            ...(wantStream ? { stream: true } : {}),
           }),
         });
-        const data = await upstream.json().catch(() => ({}));
         if (!upstream.ok) {
+          const data = await upstream.json().catch(() => ({}));
           return sendJson(res, 502, { error: `upstream ${upstream.status}`, detail: data?.error?.message || '' });
         }
+        if (wantStream && upstream.body) {
+          // SSE passthrough: forward upstream chunks untouched.
+          sseHeaders(res);
+          try {
+            for await (const chunk of upstream.body) res.write(chunk);
+          } catch { /* upstream cut off; close what we have */ }
+          return res.end();
+        }
+        const data = await upstream.json().catch(() => ({}));
         const content = data?.choices?.[0]?.message?.content || '';
         return sendJson(res, 200, { content, mock: false, usage: data.usage || null });
       }

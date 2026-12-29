@@ -250,3 +250,124 @@ export function assemblePrompt({
 export function previewPrompt(messages) {
   return messages.map(m => `--- ${m.role} ---\n${m.content}`).join('\n\n');
 }
+
+// ---------- Character card export (SillyTavern V2 / chara) ----------
+export function exportCharacterCard(card) {
+  if (!card) throw new Error('card is required');
+  const data = {
+    name: card.name || 'Unnamed',
+    description: card.description || '',
+    personality: card.personality || '',
+    scenario: card.scenario || '',
+    first_mes: card.firstMes || '',
+    mes_example: card.mesExample || '',
+    creator_notes: card.creatorNotes || '',
+    system_prompt: card.systemPrompt || '',
+    post_history_instructions: card.postHistoryInstructions || '',
+    alternate_greetings: asArray(card.alternateGreetings),
+    tags: asArray(card.tags),
+    creator: card.creator || '',
+    character_version: card.characterVersion || '',
+    extensions: card.extensions || {},
+  };
+  if (card.characterBook?.entries?.length) {
+    data.character_book = {
+      name: card.characterBook.name || 'worldbook',
+      entries: card.characterBook.entries.map((e, i) => ({
+        id: e.id ?? i,
+        keys: asArray(e.keys),
+        secondary_keys: asArray(e.secondaryKeys),
+        comment: e.name || `entry-${i}`,
+        content: e.content || '',
+        constant: !!e.constant,
+        selective: !!e.selective,
+        insertion_order: typeof e.order === 'number' ? e.order : 100,
+        order: typeof e.order === 'number' ? e.order : 100,
+        enabled: e.enabled !== false,
+        position: 'before_char',
+        extensions: {},
+      })),
+      extensions: {},
+    };
+  }
+  return { spec: 'chara_card_v2', spec_version: '2.0', data };
+}
+
+// ---------- SSE streaming (OpenAI-compatible delta chunks) ----------
+// Feed raw text chunks (may split mid-line / mid-JSON); onDelta(text) per token piece.
+export function createSseParser(onDelta) {
+  let buffer = '';
+  let done = false;
+  function handleLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const payload = trimmed.slice(5).trim();
+    if (payload === '[DONE]') { done = true; return; }
+    if (!payload) return;
+    let json;
+    try { json = JSON.parse(payload); } catch { return; }
+    const delta = json?.choices?.[0]?.delta?.content
+      ?? json?.choices?.[0]?.message?.content
+      ?? json?.choices?.[0]?.text
+      ?? '';
+    if (delta) onDelta(delta);
+  }
+  return {
+    feed(chunk) {
+      buffer += String(chunk || '');
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        handleLine(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+      }
+    },
+    finish() {
+      if (buffer) { handleLine(buffer); buffer = ''; }
+      return done;
+    },
+    get done() { return done; },
+  };
+}
+
+export function chunkText(text, size = 4) {
+  const chars = [...String(text || '')];
+  const out = [];
+  for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join(''));
+  return out.length ? out : [''];
+}
+
+// ---------- Reroll: versions on the last assistant message ----------
+export function makeAssistantMessage(content) {
+  return { role: 'assistant', content, versions: [content], versionIndex: 0 };
+}
+
+export function normalizeMessage(m) {
+  if (m?.role === 'assistant' && !Array.isArray(m.versions)) {
+    return { ...m, versions: [m.content], versionIndex: 0 };
+  }
+  return m;
+}
+
+export function canReroll(history) {
+  if (!Array.isArray(history) || history.length < 2) return false;
+  const last = history[history.length - 1];
+  return last?.role === 'assistant' && history.some(m => m.role === 'user');
+}
+
+// Append a freshly generated version and make it current. Returns the message.
+export function appendVersion(msg, content) {
+  const m = normalizeMessage(msg);
+  m.versions.push(content);
+  m.versionIndex = m.versions.length - 1;
+  m.content = content;
+  return m;
+}
+
+// Move within existing versions (dir -1/+1), clamped at both ends.
+export function switchVersion(msg, dir) {
+  const m = normalizeMessage(msg);
+  const next = Math.min(m.versions.length - 1, Math.max(0, m.versionIndex + dir));
+  m.versionIndex = next;
+  m.content = m.versions[next];
+  return m;
+}

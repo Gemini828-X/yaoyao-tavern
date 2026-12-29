@@ -1,6 +1,8 @@
 import {
   parsePreset, parseWorldBook, parseCharacterCard, parsePngCard,
   triggerWorldBook, assemblePrompt, previewPrompt,
+  exportCharacterCard, createSseParser,
+  makeAssistantMessage, normalizeMessage, canReroll, appendVersion, switchVersion,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -11,6 +13,7 @@ const state = {
   world: { entries: [] },
   history: [],
   vars: {},
+  busy: false,
 };
 
 function saveHistory() {
@@ -22,7 +25,8 @@ function saveHistory() {
 function render() {
   const chat = $('chat');
   chat.innerHTML = '';
-  for (const m of state.history) {
+  state.history = state.history.map(normalizeMessage);
+  state.history.forEach((m, i) => {
     const div = document.createElement('div');
     div.className = `msg ${m.role}`;
     const who = document.createElement('div');
@@ -31,27 +35,51 @@ function render() {
     const body = document.createElement('div');
     body.textContent = m.content;
     div.append(who, body);
+    // Reroll + version switch only on the last assistant message.
+    if (i === state.history.length - 1 && canReroll(state.history)) {
+      const bar = document.createElement('div');
+      bar.className = 'msg-actions';
+      if (m.versions.length > 1) {
+        const prev = document.createElement('button');
+        prev.type = 'button'; prev.textContent = '‹';
+        prev.disabled = state.busy || m.versionIndex === 0;
+        prev.addEventListener('click', () => { switchVersion(m, -1); saveHistory(); render(); });
+        const label = document.createElement('span');
+        label.textContent = `${m.versionIndex + 1}/${m.versions.length}`;
+        const next = document.createElement('button');
+        next.type = 'button'; next.textContent = '›';
+        next.disabled = state.busy || m.versionIndex === m.versions.length - 1;
+        next.addEventListener('click', () => { switchVersion(m, 1); saveHistory(); render(); });
+        bar.append(prev, label, next);
+      }
+      const reroll = document.createElement('button');
+      reroll.type = 'button'; reroll.textContent = '重新生成';
+      reroll.disabled = state.busy;
+      reroll.addEventListener('click', rerollLast);
+      bar.append(reroll);
+      div.append(bar);
+    }
     chat.append(div);
-  }
+  });
   chat.scrollTop = chat.scrollHeight;
 }
 
 function restart() {
   state.history = state.card.firstMes
-    ? [{ role: 'assistant', content: state.card.firstMes }]
+    ? [makeAssistantMessage(state.card.firstMes)]
     : [];
   saveHistory();
   render();
 }
 
-function buildMessages() {
-  const scan = state.history.slice(-6).map(m => m.content).join('\n');
+function buildMessages(history = state.history) {
+  const scan = history.slice(-6).map(m => m.content).join('\n');
   const worldEntries = triggerWorldBook(state.world.entries, scan);
   return assemblePrompt({
     preset: state.preset,
     card: state.card,
     worldEntries,
-    history: state.history,
+    history,
     innerVoice: $('innerToggle').checked,
     narration: $('narrationToggle').checked,
     wordBand: $('wordBand').value || null,
@@ -163,25 +191,97 @@ $('previewBtn').addEventListener('click', () => {
   if (!pre.hidden) pre.textContent = previewPrompt(buildMessages());
 });
 
+// Stream one reply; onDelta receives each text piece as it arrives.
+async function streamChat(messages, onDelta) {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ messages, mock: $('mockToggle').checked, stream: true }),
+  });
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error ? `${data.error} ${data.detail || ''}` : `请求失败 ${res.status}`);
+  }
+  if ((res.headers.get('content-type') || '').includes('application/json')) {
+    const data = await res.json();
+    if (data.content) onDelta(data.content);
+    return;
+  }
+  const parser = createSseParser(onDelta);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parser.feed(decoder.decode(value, { stream: true }));
+  }
+  parser.feed(decoder.decode());
+  parser.finish();
+}
+
+async function generateInto(msg, messages) {
+  state.busy = true;
+  render();
+  try {
+    await streamChat(messages, piece => {
+      msg.content += piece;
+      msg.versions[msg.versionIndex] = msg.content;
+      render();
+    });
+    if (!msg.content) msg.content = msg.versions[msg.versionIndex] = '（空回复）';
+  } finally {
+    state.busy = false;
+    saveHistory();
+    render();
+  }
+}
+
+async function rerollLast() {
+  if (state.busy || !canReroll(state.history)) return;
+  const last = state.history[state.history.length - 1];
+  const messages = buildMessages(state.history.slice(0, -1));
+  appendVersion(last, '');
+  try {
+    await generateInto(last, messages);
+  } catch (err) {
+    // Drop the failed version, restore the previous one.
+    last.versions.pop();
+    switchVersion(last, 0);
+    last.versionIndex = last.versions.length - 1;
+    last.content = last.versions[last.versionIndex];
+    saveHistory();
+    render();
+    alert(`重新生成失败：${err.message}`);
+  }
+}
+
 $('composer').addEventListener('submit', async e => {
   e.preventDefault();
+  if (state.busy) return;
   const text = $('input').value.trim();
   if (!text) return;
   $('input').value = '';
   state.history.push({ role: 'user', content: text });
+  const reply = makeAssistantMessage('');
+  state.history.push(reply);
   render();
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ messages: buildMessages(), mock: $('mockToggle').checked }),
-  });
-  const data = await res.json();
-  state.history.push({
-    role: 'assistant',
-    content: data.content || `出错了：${data.error || '未知错误'} ${data.detail || ''}`,
-  });
-  saveHistory();
-  render();
+  try {
+    await generateInto(reply, buildMessages(state.history.slice(0, -1)));
+  } catch (err) {
+    reply.content = reply.versions[0] = `出错了：${err.message}`;
+    saveHistory();
+    render();
+  }
+});
+
+$('exportCardBtn')?.addEventListener('click', () => {
+  const json = JSON.stringify(exportCharacterCard(state.card), null, 2);
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${state.card.name}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
 });
 
 fetch('/api/config').then(r => r.json()).then(cfg => {

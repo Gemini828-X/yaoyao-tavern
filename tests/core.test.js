@@ -158,3 +158,129 @@ test('mock chat 一轮（后端代理）', async () => {
     server.close();
   }
 });
+
+import {
+  exportCharacterCard, createSseParser, chunkText,
+  makeAssistantMessage, canReroll, appendVersion, switchVersion,
+} from '../public/core.js';
+import { createServer as createHttpServer } from 'node:http';
+
+test('sse parser: 跨 chunk 拆行与 [DONE]', () => {
+  const pieces = [];
+  const parser = createSseParser(p => pieces.push(p));
+  const wire = 'data: {"choices":[{"delta":{"content":"妈妈"}}]}\n\n'
+    + 'data: {"choices":[{"delta":{"content":"回来啦"}}]}\n\n'
+    + 'data: [DONE]\n\n';
+  // Feed 3 chars at a time to force splits inside JSON and lines.
+  for (const c of chunkText(wire, 3)) parser.feed(c);
+  assert.equal(parser.finish(), true);
+  assert.equal(pieces.join(''), '妈妈回来啦');
+});
+
+test('mock stream: SSE 分片吐字并以 [DONE] 收尾', async () => {
+  const server = createServer();
+  await new Promise(r => server.listen(0, r));
+  try {
+    const port = server.address().port;
+    const res = await fetch(`http://127.0.0.1:${port}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mock: true, stream: true, mockDelayMs: 0,
+        messages: [{ role: 'user', content: '妈妈我回来了' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok((res.headers.get('content-type') || '').includes('text/event-stream'));
+    const pieces = [];
+    const parser = createSseParser(p => pieces.push(p));
+    parser.feed(await res.text());
+    assert.equal(parser.finish(), true);
+    assert.ok(pieces.length > 3, `pieces=${pieces.length}`);
+    assert.ok(pieces.join('').includes('妈妈我回来了'));
+  } finally {
+    server.close();
+  }
+});
+
+test('upstream stream: stream:true 透传且带鉴权', async () => {
+  let seenBody = null;
+  let seenAuth = null;
+  const upstream = createHttpServer(async (req, res) => {
+    seenAuth = req.headers.authorization;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    seenBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"乖"}}]}\n\n');
+    res.write('data: {"choices":[{"delta":{"content":"儿子"}}]}\n\n');
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise(r => upstream.listen(0, r));
+  const server = createServer({
+    config: {
+      base_url: `http://127.0.0.1:${upstream.address().port}/v1`,
+      api_key: 'test-key-not-real',
+      model: 'test-model',
+    },
+  });
+  await new Promise(r => server.listen(0, r));
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const pieces = [];
+    const parser = createSseParser(p => pieces.push(p));
+    parser.feed(await res.text());
+    assert.equal(parser.finish(), true);
+    assert.equal(pieces.join(''), '乖儿子');
+    assert.equal(seenBody.stream, true);
+    assert.equal(seenBody.model, 'test-model');
+    assert.equal(seenAuth, 'Bearer test-key-not-real');
+  } finally {
+    server.close();
+    upstream.close();
+  }
+});
+
+test('reroll: 版本追加与切换、canReroll 边界', () => {
+  const msg = makeAssistantMessage('第一版');
+  appendVersion(msg, '第二版');
+  assert.equal(msg.content, '第二版');
+  assert.equal(msg.versionIndex, 1);
+  switchVersion(msg, -1);
+  assert.equal(msg.content, '第一版');
+  switchVersion(msg, -1); // clamped
+  assert.equal(msg.versionIndex, 0);
+  switchVersion(msg, 1);
+  assert.equal(msg.content, '第二版');
+
+  assert.equal(canReroll([{ role: 'assistant', content: '开场' }]), false);
+  assert.equal(canReroll([
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'yo' },
+  ]), true);
+  assert.equal(canReroll([
+    { role: 'assistant', content: 'yo' },
+    { role: 'user', content: 'hi' },
+  ]), false);
+});
+
+test('card export: V2 chara 结构往返', () => {
+  const card = parseCharacterCard(readJson('../examples/cards/s-mama.json'));
+  card.characterBook = parseWorldBook(readJson('../examples/worldbook.json'));
+  const exported = exportCharacterCard(card);
+  assert.equal(exported.spec, 'chara_card_v2');
+  assert.equal(exported.spec_version, '2.0');
+  assert.equal(exported.data.name, '极致S妈妈');
+  assert.ok(exported.data.first_mes.includes('跪下'));
+  assert.ok(Array.isArray(exported.data.alternate_greetings));
+  assert.ok(exported.data.character_book.entries.length > 0);
+  const roundTrip = parseCharacterCard(exported);
+  assert.equal(roundTrip.name, card.name);
+  assert.equal(roundTrip.firstMes, card.firstMes);
+  assert.equal(roundTrip.mesExample, card.mesExample);
+  assert.equal(roundTrip.characterBook.entries.length, card.characterBook.entries.length);
+});
