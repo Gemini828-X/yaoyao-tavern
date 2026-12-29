@@ -20,3 +20,16 @@ button { cursor: pointer; }
 #composer { display: flex; gap: 8px; padding: 10px; background: #221c33; }
 #input { flex: 1; resize: none; }
 @media (max-width: 640px) { .msg { max-width: 94%; } header h1 { font-size: 16px; } }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #b79cff; outline-offset: 2px; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+#composer { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+#sendBtn { align-self: stretch; min-width: 72px; font-weight: 600; }
+.msg { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  header { gap: 6px; padding: 8px; }
+  header select { flex: 1 1 140px; min-width: 0; }
+  #chat { padding: 10px; }
+  #composer { gap: 6px; padding-left: 8px; padding-right: 8px; }
+  #sendBtn { min-width: 64px; }
+}

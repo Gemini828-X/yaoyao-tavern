@@ -67,8 +67,9 @@
 <main id="chat" aria-live="polite"></main>
 
 <form id="composer">
-  <textarea id="input" rows="2" placeholder="说点什么…" autocomplete="off"></textarea>
-  <button type="submit">发送</button>
+  <label class="sr-only" for="input">消息</label>
+  <textarea id="input" rows="2" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）" autocomplete="off" enterkeyhint="send"></textarea>
+  <button id="sendBtn" type="submit">发送</button>
 </form>
 
 <script type="module" src="/app.js"></script>
