@@ -346,7 +346,21 @@ $('cardSelect').addEventListener('change', e => {
   ensureBranches();
 });
 $('restartBtn').addEventListener('click', restart);
-$('settingsBtn').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
+function openPanel(name) {
+  const settings = $('settings');
+  settings.hidden = false;
+  $('settingsBtn').setAttribute('aria-expanded', 'true');
+  document.querySelectorAll('#panelNav button').forEach((b) => b.classList.toggle('active', b.dataset.panel === name));
+  const target = document.getElementById(`panel-${name}`) || $('panel-api');
+  target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  target.focus({ preventScroll: true });
+}
+$('settingsBtn').addEventListener('click', () => {
+  const settings = $('settings');
+  settings.hidden = !settings.hidden;
+  $('settingsBtn').setAttribute('aria-expanded', String(!settings.hidden));
+});
+document.querySelectorAll('#panelNav button').forEach((b) => b.addEventListener('click', () => openPanel(b.dataset.panel)));
 
 function applyPreset(json) {
   state.preset = parsePreset(json);

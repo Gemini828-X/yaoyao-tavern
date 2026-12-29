@@ -11,11 +11,19 @@
   <h1>瑶瑶酒馆</h1>
   <select id="cardSelect" aria-label="角色卡"></select>
   <button id="restartBtn" type="button">重新开场</button>
-  <button id="settingsBtn" type="button">设置</button>
+  <nav id="panelNav" aria-label="功能面板">
+    <button type="button" data-panel="api">🔌 连接</button>
+    <button type="button" data-panel="preset">🎛 预设</button>
+    <button type="button" data-panel="world">📖 世界书</button>
+    <button type="button" data-panel="character">🪪 角色</button>
+    <button type="button" data-panel="chats">💬 聊天</button>
+    <button type="button" data-panel="more">⚙ 设置</button>
+  </nav>
+  <button id="settingsBtn" type="button" aria-expanded="false">面板</button>
 </header>
 
 <section id="settings" hidden>
-  <h2>模型配置（只存本地后端）</h2>
+  <h2 id="panel-api" tabindex="-1">模型配置（只存本地后端）</h2>
   <label>base_url <input id="cfgBase" placeholder="https://api.example.com/v1"></label>
   <label>api_key <input id="cfgKey" type="password" placeholder="留空表示不修改"></label>
   <label>model（手动填） <input id="cfgModel" placeholder="模型名"></label>
@@ -28,7 +36,7 @@
   <button id="cfgSave" type="button">保存配置</button>
   <span id="cfgStatus"></span>
 
-  <h2>导入</h2>
+  <h2 id="panel-preset" tabindex="-1">导入</h2>
   <p>也可以把预设 / 世界书 / 角色卡 JSON 或 PNG、正则脚本直接拖进窗口，自动识别导入。</p>
   <span id="importStatus"></span>
   <label>预设 JSON <input id="presetFile" type="file" accept=".json"></label>
@@ -38,16 +46,16 @@
   <button id="exportPresetBtn" type="button">导出预设 JSON（SillyTavern 格式）</button>
   <div id="presetEntries"></div>
 
-  <h2>历史分支</h2>
+  <h2 id="panel-chats" tabindex="-1">历史分支</h2>
   <div id="branchList"></div>
   <button id="exportChatJsonBtn" type="button">导出当前分支聊天 JSON</button>
   <button id="exportChatMdBtn" type="button">导出当前分支聊天 Markdown</button>
 
-  <h2>快速回复</h2>
+  <h2 id="panel-more" tabindex="-1">快速回复</h2>
   <div id="quickEditor"></div>
   <button id="quickAddBtn" type="button">新增快速回复</button>
 
-  <h2>角色卡编辑</h2>
+  <h2 id="panel-character" tabindex="-1">角色卡编辑</h2>
   <div id="cardEditor">
     <label>名称 <input id="cardName"></label>
     <label>描述 <textarea id="cardDescription" rows="3"></textarea></label>
@@ -59,17 +67,17 @@
     <span id="cardEditStatus"></span>
   </div>
 
-  <h2>世界书编辑</h2>
+  <h2 id="panel-world" tabindex="-1">世界书编辑</h2>
   <div id="worldEditor"></div>
   <button id="worldAddBtn" type="button">新增条目</button>
   <button id="exportWorldBtn" type="button">导出世界书 JSON（SillyTavern 格式）</button>
 
-  <h2>正则脚本</h2>
+  <h2 id="panel-more-regex" tabindex="-1">正则脚本</h2>
   <label>正则脚本 JSON <input id="regexFile" type="file" accept=".json"></label>
   <label class="row"><input id="regexToggle" type="checkbox" checked> 启用正则替换（只处理 AI 输出 placement=2，其余档位忽略）</label>
   <div id="regexList"></div>
 
-  <h2>模式</h2>
+  <h2 id="panel-more-mode" tabindex="-1">模式</h2>
   <label class="row"><input id="innerToggle" type="checkbox"> 内心话（斜体）</label>
   <label class="row"><input id="narrationToggle" type="checkbox"> 旁白</label>
   <label>字数档
