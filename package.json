@@ -1,0 +1,15 @@
+{
+  "description": "瑶瑶酒馆：开源酒馆雏形，直调 OpenAI 兼容模型，兼容 SillyTavern 预设/世界书/角色卡格式",
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "name": "yaoyao-tavern",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/core.test.js"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

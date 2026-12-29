@@ -1,0 +1,252 @@
+// Yaoyao Tavern core: parsing, world-book triggering, macros, prompt assembly.
+// Zero dependencies. Runs in the browser and in Node (tests import this file).
+
+export function estimateTokens(text) {
+  // Rough mixed CJK/ASCII estimate, only used for budget trimming.
+  return Math.ceil(String(text || '').length / 2);
+}
+
+function asArray(v) {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string') return v.split(',').map(s => s.trim()).filter(Boolean);
+  return [];
+}
+
+// ---------- Preset (SillyTavern-style) ----------
+export function parsePreset(json) {
+  if (!json || typeof json !== 'object') throw new Error('preset must be a JSON object');
+  const prompts = Array.isArray(json.prompts) ? json.prompts : [];
+  const enabledIds = new Set();
+  const orderIds = [];
+  for (const group of json.prompt_order || []) {
+    for (const entry of group.order || []) {
+      orderIds.push(entry.identifier);
+      if (entry.enabled) enabledIds.add(entry.identifier);
+    }
+  }
+  const byId = new Map(prompts.map(p => [p.identifier, p]));
+  const ordered = [];
+  const seen = new Set();
+  for (const id of orderIds) {
+    if (byId.has(id) && !seen.has(id)) { ordered.push(byId.get(id)); seen.add(id); }
+  }
+  for (const p of prompts) if (!seen.has(p.identifier)) ordered.push(p);
+  const entries = ordered.map(p => ({
+    identifier: p.identifier,
+    name: p.name || p.identifier || '(unnamed)',
+    role: p.role || 'system',
+    content: p.content || '',
+    marker: !!p.marker,
+    enabled: enabledIds.size ? enabledIds.has(p.identifier) : p.enabled !== false,
+    injectionDepth: p.injection_depth ?? null,
+  }));
+  const params = {};
+  for (const k of ['temperature', 'top_p', 'top_k', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'openai_max_context', 'openai_max_tokens']) {
+    if (json[k] !== undefined) params[k] = json[k];
+  }
+  return { entries, params };
+}
+
+// ---------- World book ----------
+export function parseWorldBook(json) {
+  if (!json || typeof json !== 'object') throw new Error('world book must be a JSON object');
+  let raw = [];
+  if (Array.isArray(json.entries)) raw = json.entries;
+  else if (json.entries && typeof json.entries === 'object') raw = Object.values(json.entries);
+  else if (Array.isArray(json)) raw = json;
+  const entries = raw.map((e, i) => ({
+    id: e.id ?? e.uid ?? i,
+    name: e.name || e.comment || `entry-${i}`,
+    keys: asArray(e.keys ?? e.key),
+    secondaryKeys: asArray(e.secondary_keys ?? e.keysecondary),
+    selective: !!e.selective,
+    constant: !!e.constant,
+    content: e.content || '',
+    order: typeof e.order === 'number' ? e.order : 100,
+    enabled: e.enabled !== false && !e.disable,
+    probability: typeof e.probability === 'number' ? e.probability : 100,
+  }));
+  return { name: json.name || 'worldbook', entries };
+}
+
+function keyHit(key, text) {
+  if (!key) return false;
+  // /regex/flags form
+  const m = /^\/(.+)\/([a-z]*)$/.exec(key);
+  if (m) {
+    try { return new RegExp(m[1], m[2]).test(text); } catch { return false; }
+  }
+  return text.toLowerCase().includes(key.toLowerCase());
+}
+
+export function triggerWorldBook(entries, scanText, { budgetTokens = 2000, random = Math.random } = {}) {
+  const text = String(scanText || '');
+  const hit = [];
+  for (const e of entries || []) {
+    if (!e.enabled || !e.content) continue;
+    let ok = e.constant;
+    if (!ok && e.keys.length) ok = e.keys.some(k => keyHit(k, text));
+    if (ok && e.selective && e.secondaryKeys.length) {
+      ok = e.secondaryKeys.some(k => keyHit(k, text));
+    }
+    if (ok && e.probability < 100 && random() * 100 >= e.probability) ok = false;
+    if (ok) hit.push(e);
+  }
+  // Higher order = higher priority when trimming to budget.
+  const byPriority = [...hit].sort((a, b) => b.order - a.order);
+  const kept = [];
+  let used = 0;
+  for (const e of byPriority) {
+    const cost = estimateTokens(e.content);
+    if (kept.length && used + cost > budgetTokens) continue;
+    kept.push(e);
+    used += cost;
+  }
+  // Assembly order: ascending order value.
+  return kept.sort((a, b) => a.order - b.order);
+}
+
+// ---------- Character card ----------
+export function parseCharacterCard(json) {
+  if (!json || typeof json !== 'object') throw new Error('card must be a JSON object');
+  const d = json.data && typeof json.data === 'object' ? json.data : json;
+  const book = d.character_book ? parseWorldBook(d.character_book) : null;
+  return {
+    name: d.name || 'Unnamed',
+    description: d.description || '',
+    personality: d.personality || '',
+    scenario: d.scenario || '',
+    firstMes: d.first_mes || '',
+    alternateGreetings: asArray(d.alternate_greetings),
+    mesExample: d.mes_example || '',
+    systemPrompt: d.system_prompt || '',
+    postHistoryInstructions: d.post_history_instructions || '',
+    creatorNotes: d.creator_notes || '',
+    tags: asArray(d.tags),
+    characterBook: book,
+    spec: json.spec || 'v1',
+  };
+}
+
+function base64ToText(b64) {
+  const bin = typeof Buffer !== 'undefined'
+    ? Buffer.from(b64, 'base64')
+    : Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  return new TextDecoder('utf-8').decode(bin);
+}
+
+// Parse a PNG character card: tEXt chunks named "chara" (V2) or "ccv3" (V3).
+export function parsePngCard(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (buf.length < 8 || sig.some((b, i) => buf[i] !== b)) throw new Error('not a PNG file');
+  const chunks = {};
+  let off = 8;
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  while (off + 12 <= buf.length) {
+    const len = dv.getUint32(off);
+    const type = String.fromCharCode(...buf.slice(off + 4, off + 8));
+    const data = buf.slice(off + 8, off + 8 + len);
+    if (type === 'tEXt' || type === 'iTXt') {
+      const zero = data.indexOf(0);
+      if (zero > 0) {
+        const keyword = new TextDecoder('latin1').decode(data.slice(0, zero));
+        chunks[keyword] = new TextDecoder('latin1').decode(data.slice(zero + 1));
+      }
+    }
+    if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  const raw = chunks.ccv3 || chunks.chara;
+  if (!raw) throw new Error('PNG has no chara/ccv3 card chunk');
+  let json;
+  try { json = JSON.parse(base64ToText(raw.trim())); }
+  catch { json = JSON.parse(raw); }
+  return parseCharacterCard(json);
+}
+
+// ---------- Macros & variables ----------
+export function processMacros(text, ctx = {}) {
+  const vars = ctx.vars || (ctx.vars = {});
+  let out = String(text || '');
+  out = out.replace(/\{\{setvar::([^:}]+)::([\s\S]*?)\}\}/g, (_, name, value) => {
+    vars[name.trim()] = value;
+    return '';
+  });
+  out = out.replace(/\{\{getvar::([^}]+)\}\}/g, (_, name) => vars[name.trim()] ?? '');
+  out = out.replace(/\{\{char\}\}/gi, ctx.charName || 'Character');
+  out = out.replace(/\{\{user\}\}/gi, ctx.userName || 'User');
+  out = out.replace(/\{\{random::([^}]+)\}\}/g, (_, opts) => {
+    const list = opts.split(',').map(s => s.trim()).filter(Boolean);
+    return list.length ? list[Math.floor((ctx.random || Math.random)() * list.length)] : '';
+  });
+  return out;
+}
+
+// ---------- Prompt assembly ----------
+const SAO_LEVELS = {
+  1: '骚档一档（勾）：眼神和半句话撩人，不直说。',
+  2: '骚档二档（骚）：直白说想要，主动贴近。',
+  3: '骚档三档（骚到底）：端庄全丢，主动求、主动送；称呼和谁占上风不变。',
+};
+
+export function assemblePrompt({
+  preset = null,
+  card,
+  worldEntries = [],
+  history = [],
+  userName = '阿潇',
+  historyLimit = 40,
+  innerVoice = false,
+  narration = false,
+  wordBand = null,
+  saoLevel = 0,
+  vars = {},
+} = {}) {
+  if (!card) throw new Error('card is required');
+  const ctx = { charName: card.name, userName, vars };
+  const systemParts = [];
+
+  if (preset) {
+    for (const e of preset.entries) {
+      if (!e.enabled || e.marker || !e.content.trim()) continue;
+      systemParts.push(processMacros(e.content, ctx).trim());
+    }
+  }
+  if (card.systemPrompt) systemParts.push(processMacros(card.systemPrompt, ctx).trim());
+  const cardParts = [
+    card.description && `【角色】${card.description}`,
+    card.personality && `【性格】${card.personality}`,
+    card.scenario && `【场景】${card.scenario}`,
+  ].filter(Boolean).map(s => processMacros(s, ctx));
+  if (cardParts.length) systemParts.push(cardParts.join('\n'));
+
+  if (worldEntries.length) {
+    systemParts.push('【世界书】\n' + worldEntries.map(e => processMacros(e.content, ctx).trim()).join('\n'));
+  }
+  if (card.mesExample) {
+    systemParts.push('【示例对话，只学语气骨架，禁止原句照抄】\n' + processMacros(card.mesExample, ctx).trim());
+  }
+
+  const messages = [];
+  if (systemParts.length) messages.push({ role: 'system', content: systemParts.join('\n\n') });
+  for (const m of history.slice(-historyLimit)) {
+    messages.push({ role: m.role, content: processMacros(m.content, ctx) });
+  }
+
+  const post = [];
+  if (card.postHistoryInstructions) post.push(processMacros(card.postHistoryInstructions, ctx).trim());
+  if (innerVoice) post.push('内心话开启：每条回复带一句她的内心想法，用*斜体*标出，与对白分开。');
+  if (narration) post.push('旁白开启：动作与场景用第三人称旁白单独成段，对白与旁白分开。');
+  if (!innerVoice && !narration) post.push('纯对话：只写她说出口的话，不写旁白和心理描写。');
+  if (wordBand) post.push(`字数控制：每条回复${wordBand}字，一句一个意思，超了自己砍。`);
+  if (SAO_LEVELS[saoLevel]) post.push(SAO_LEVELS[saoLevel]);
+  post.push('后置自检：叫对人了吗？谁占上风对吗？当前剧情走到哪一步，不跳步。结尾不发句号。');
+  messages.push({ role: 'system', content: post.join('\n') });
+
+  return { messages, vars };
+}
+
+export function previewPrompt(messages) {
+  return messages.map(m => `--- ${m.role} ---\n${m.content}`).join('\n\n');
+}

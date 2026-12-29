@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>瑶瑶酒馆 Yaoyao Tavern</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>瑶瑶酒馆</h1>
+  <select id="cardSelect" aria-label="角色卡"></select>
+  <button id="restartBtn" type="button">重新开场</button>
+  <button id="settingsBtn" type="button">设置</button>
+</header>
+
+<section id="settings" hidden>
+  <h2>模型配置（只存本地后端）</h2>
+  <label>base_url <input id="cfgBase" placeholder="https://api.example.com/v1"></label>
+  <label>api_key <input id="cfgKey" type="password" placeholder="留空表示不修改"></label>
+  <label>model <input id="cfgModel" placeholder="模型名"></label>
+  <label class="row"><input id="mockToggle" type="checkbox" checked> mock 模式（不花钱演示）</label>
+  <button id="cfgSave" type="button">保存配置</button>
+  <span id="cfgStatus"></span>
+
+  <h2>导入</h2>
+  <label>预设 JSON <input id="presetFile" type="file" accept=".json"></label>
+  <label>世界书 JSON <input id="worldFile" type="file" accept=".json"></label>
+  <label>角色卡 JSON/PNG <input id="cardFile" type="file" accept=".json,.png"></label>
+  <div id="presetEntries"></div>
+
+  <h2>模式</h2>
+  <label class="row"><input id="innerToggle" type="checkbox"> 内心话（斜体）</label>
+  <label class="row"><input id="narrationToggle" type="checkbox"> 旁白</label>
+  <label>字数档
+    <select id="wordBand">
+      <option value="">不限</option>
+      <option value="20-50">短 20-50</option>
+      <option value="40-90">中 40-90</option>
+      <option value="100-300">长 100-300</option>
+      <option value="300-800">长篇 300-800</option>
+    </select>
+  </label>
+  <label>骚档
+    <select id="saoLevel">
+      <option value="0">关</option>
+      <option value="1">一档勾</option>
+      <option value="2">二档骚</option>
+      <option value="3">三档骚到底</option>
+    </select>
+  </label>
+  <button id="previewBtn" type="button">拼装预览</button>
+  <pre id="preview" hidden></pre>
+</section>
+
+<main id="chat" aria-live="polite"></main>
+
+<form id="composer">
+  <textarea id="input" rows="2" placeholder="说点什么…" autocomplete="off"></textarea>
+  <button type="submit">发送</button>
+</form>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
