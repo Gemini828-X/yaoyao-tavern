@@ -6,6 +6,8 @@ import {
   createWorldEntry, upsertWorldEntry, removeWorldEntry, exportWorldBook,
   loadVars, saveVars, clearVars,
   parseRegexScripts, applyRegexScripts,
+  planSummary, buildSummaryPrompt, loadSummary, saveSummary, clearSummary,
+  parseModelList, mergeModelOptions,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -17,6 +19,8 @@ const state = {
   history: [],
   vars: {},
   regexScripts: [],
+  summary: { text: '', coveredCount: 0 },
+  models: [],
   busy: false,
 };
 
@@ -79,6 +83,8 @@ function render() {
 
 function restart() {
   state.vars = clearVars(localStorage, state.card.name);
+  state.summary = clearSummary(localStorage, state.card.name);
+  renderSummaryStatus();
   state.history = state.card.firstMes
     ? [makeAssistantMessage(state.card.firstMes)]
     : [];
@@ -86,14 +92,57 @@ function restart() {
   render();
 }
 
+function renderSummaryStatus() {
+  const el = $('summaryStatus');
+  if (!el) return;
+  el.textContent = state.summary.text
+    ? `已摘要前 ${state.summary.coveredCount} 条（${state.summary.text.length}字）`
+    : '暂无摘要';
+}
+
+// Fold old history into the summary when the uncovered tail passes the
+// threshold. Runs before generation; failure leaves history untouched.
+async function maybeSummarize() {
+  if (!$('summaryToggle')?.checked || !state.card) return;
+  const threshold = Number($('summaryThreshold')?.value) || 6000;
+  const plan = planSummary(state.history, {
+    coveredCount: state.summary.coveredCount,
+    thresholdTokens: threshold,
+    keepRecent: 12,
+  });
+  if (!plan.needed) return;
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      messages: buildSummaryPrompt({
+        cardName: state.card.name,
+        previousSummary: state.summary.text,
+        messages: plan.toSummarize,
+      }),
+      mock: $('mockToggle').checked,
+      model: currentModel(),
+      stream: false,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.content) throw new Error(data.error || '摘要失败');
+  state.summary = { text: data.content.trim(), coveredCount: plan.newCoveredCount };
+  saveSummary(localStorage, state.card.name, state.summary);
+  renderSummaryStatus();
+}
+
 function buildMessages(history = state.history) {
   const scan = history.slice(-6).map(m => m.content).join('\n');
   const worldEntries = triggerWorldBook(state.world.entries, scan);
+  const summaryOn = $('summaryToggle')?.checked && state.summary.text;
+  const covered = summaryOn ? Math.min(state.summary.coveredCount, history.length) : 0;
   const assembled = assemblePrompt({
     preset: state.preset,
     card: state.card,
     worldEntries,
-    history,
+    history: history.slice(covered),
+    summary: summaryOn ? state.summary.text : '',
     innerVoice: $('innerToggle').checked,
     narration: $('narrationToggle').checked,
     wordBand: $('wordBand').value || null,
@@ -125,6 +174,8 @@ async function loadBuiltin() {
   });
   state.card = state.cards[0];
   state.vars = loadVars(localStorage, state.card.name);
+  state.summary = loadSummary(localStorage, state.card.name);
+  renderSummaryStatus();
   loadRegexScripts();
 
   try {
@@ -159,6 +210,8 @@ async function readJsonFile(file) {
 $('cardSelect').addEventListener('change', e => {
   state.card = state.cards[Number(e.target.value)];
   state.vars = loadVars(localStorage, state.card.name);
+  state.summary = loadSummary(localStorage, state.card.name);
+  renderSummaryStatus();
   restart();
 });
 $('restartBtn').addEventListener('click', restart);
@@ -189,6 +242,8 @@ $('cardFile').addEventListener('change', async e => {
   state.card = card;
   if (card.characterBook) { state.world = card.characterBook; renderWorldEditor(); }
   state.vars = loadVars(localStorage, state.card.name);
+  state.summary = loadSummary(localStorage, state.card.name);
+  renderSummaryStatus();
   restart();
 });
 
@@ -205,6 +260,7 @@ $('cfgSave').addEventListener('click', async () => {
   const data = await res.json();
   $('cfgStatus').textContent = data.ok ? '已保存' : '保存失败';
   $('cfgKey').value = '';
+  renderModelOptions();
 });
 
 $('previewBtn').addEventListener('click', () => {
@@ -218,7 +274,7 @@ async function streamChat(messages, onDelta) {
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ messages, mock: $('mockToggle').checked, stream: true }),
+    body: JSON.stringify({ messages, mock: $('mockToggle').checked, model: currentModel(), stream: true }),
   });
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => ({}));
@@ -261,6 +317,7 @@ async function generateInto(msg, messages) {
 async function rerollLast() {
   if (state.busy || !canReroll(state.history)) return;
   const last = state.history[state.history.length - 1];
+  await maybeSummarize().catch(() => {});
   const messages = buildMessages(state.history.slice(0, -1));
   appendVersion(last, '');
   try {
@@ -295,6 +352,7 @@ $('composer').addEventListener('submit', async e => {
   state.history.push(reply);
   render();
   try {
+    await maybeSummarize().catch(() => {});
     await generateInto(reply, buildMessages(state.history.slice(0, -1)));
   } catch (err) {
     reply.content = reply.versions[0] = `出错了：${err.message}`;
@@ -455,9 +513,66 @@ $('regexFile')?.addEventListener('change', async e => {
 $('regexToggle')?.addEventListener('change', () => { persistRegexScripts(); render(); });
 
 
+// ---------- Multi-model switching ----------
+function currentModel() {
+  return $('modelSelect')?.value || $('cfgModel')?.value.trim() || '';
+}
+
+function renderModelOptions() {
+  const sel = $('modelSelect');
+  if (!sel) return;
+  const current = currentModel();
+  const options = mergeModelOptions(state.models, $('cfgModel').value, current);
+  sel.innerHTML = '';
+  for (const id of options) {
+    const opt = document.createElement('option');
+    opt.value = id; opt.textContent = id;
+    sel.append(opt);
+  }
+  if (current && options.includes(current)) sel.value = current;
+}
+
+// Switching takes effect immediately: next request carries body.model, and
+// the choice is also persisted to backend config in the background.
+async function applyModel(model) {
+  if (!model) return;
+  $('cfgModel').value = model;
+  renderModelOptions();
+  $('modelSelect').value = model;
+  $('modelStatus').textContent = `当前模型：${model}`;
+  fetch('/api/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model }),
+  }).catch(() => {});
+}
+
+$('modelSelect')?.addEventListener('change', e => applyModel(e.target.value));
+$('cfgModel')?.addEventListener('change', e => applyModel(e.target.value.trim()));
+
+$('fetchModelsBtn')?.addEventListener('click', async () => {
+  $('modelStatus').textContent = '拉取中…';
+  try {
+    const res = await fetch('/api/models');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error ? `${data.error} ${data.detail || ''}` : `请求失败 ${res.status}`);
+    state.models = parseModelList({ data: (data.models || []).map(id => ({ id })) });
+    renderModelOptions();
+    $('modelStatus').textContent = data.mock
+      ? '后端未配置 key/base_url，先保存配置再拉取；也可手动填模型'
+      : `拉到 ${state.models.length} 个模型，切换即时生效`;
+  } catch (err) {
+    $('modelStatus').textContent = `拉取失败：${err.message}（可手动填模型）`;
+  }
+});
+
+$('summaryToggle')?.addEventListener('change', renderSummaryStatus);
+
 fetch('/api/config').then(r => r.json()).then(cfg => {
   $('cfgBase').value = cfg.base_url || '';
   $('cfgModel').value = cfg.model || '';
+  renderModelOptions();
+  if (cfg.model) $('modelStatus').textContent = `当前模型：${cfg.model}`;
   if (cfg.has_key) $('cfgStatus').textContent = '后端已有 key';
 }).catch(() => {});
 

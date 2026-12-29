@@ -370,3 +370,133 @@ test('regex scripts: 只应用 AI 输出档、开关、捕获组与 {{match}}', 
   assert.equal(applyRegexScripts('喝茶', wrapped), '喝奶茶');
   assert.throws(() => parseRegexScripts(42));
 });
+
+import {
+  planSummary, buildSummaryPrompt, loadSummary, saveSummary, clearSummary,
+  parseModelList, mergeModelOptions,
+} from '../public/core.js';
+import { normalizeBase } from '../src/server.js';
+
+test('context summary: 超阈值计划折叠旧消息、保留最近尾巴', () => {
+  const history = Array.from({ length: 30 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    content: `第${i}条` + '话'.repeat(200),
+  }));
+  const plan = planSummary(history, { coveredCount: 0, thresholdTokens: 1000, keepRecent: 12 });
+  assert.equal(plan.needed, true);
+  assert.equal(plan.toSummarize.length, 18);
+  assert.equal(plan.newCoveredCount, 18);
+  assert.equal(plan.keep.length, 12);
+  assert.equal(plan.keep[0].content.startsWith('第18条'), true);
+  // Under threshold: no summary.
+  const small = planSummary(history.slice(0, 4), { thresholdTokens: 6000, keepRecent: 12 });
+  assert.equal(small.needed, false);
+  // Already covered prefix is not re-summarized.
+  const again = planSummary(history, { coveredCount: 18, thresholdTokens: 1000, keepRecent: 12 });
+  assert.equal(again.toSummarize.length, 0);
+  assert.equal(again.needed, false);
+});
+
+test('context summary: 摘要提示词并入旧摘要、拼装进系统层、持久化', () => {
+  const prompt = buildSummaryPrompt({
+    cardName: '极致S妈妈',
+    previousSummary: '儿子刚进书房跪下',
+    messages: [{ role: 'user', content: '妈妈我想射' }],
+  });
+  assert.ok(prompt[1].content.includes('儿子刚进书房跪下'));
+  assert.ok(prompt[1].content.includes('阿潇：妈妈我想射'));
+  assert.ok(prompt[0].content.includes('不要续写剧情'));
+
+  const card = parseCharacterCard(readJson('../examples/cards/s-mama.json'));
+  const { messages } = assemblePrompt({
+    card,
+    history: [{ role: 'user', content: '妈妈' }],
+    summary: '儿子在书房跪着，还没碰到',
+  });
+  const summaryMsg = messages.find(m => m.content.includes('【前情摘要】'));
+  assert.ok(summaryMsg);
+  assert.equal(summaryMsg.role, 'system');
+  assert.ok(messages.indexOf(summaryMsg) < messages.findIndex(m => m.content === '妈妈'));
+  // 状态四问进后置自检。
+  assert.ok(messages.at(-1).content.includes('状态四问'));
+  assert.ok(messages.at(-1).content.includes('碰到哪一步了'));
+
+  const store = new Map();
+  const storage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: k => store.delete(k),
+  };
+  saveSummary(storage, '极致S妈妈', { text: '前情', coveredCount: 18 });
+  assert.deepEqual(loadSummary(storage, '极致S妈妈'), { text: '前情', coveredCount: 18 });
+  assert.deepEqual(loadSummary(storage, '极致M妈妈'), { text: '', coveredCount: 0 });
+  assert.deepEqual(clearSummary(storage, '极致S妈妈'), { text: '', coveredCount: 0 });
+  store.set('yaoyao-tavern-summary:坏卡', '{oops');
+  assert.deepEqual(loadSummary(storage, '坏卡'), { text: '', coveredCount: 0 });
+});
+
+test('S/M 示例卡: 状态四问防跳步 + 跳步拉回示例', () => {
+  for (const path of ['../examples/cards/s-mama.json', '../examples/cards/m-mama.json']) {
+    const card = parseCharacterCard(readJson(path));
+    for (const q of ['现在在哪', '姿势离我多远', '碰到哪一步了', '上一句刚发生了什么', '一次只推一步', '拉回当前步']) {
+      assert.ok(card.postHistoryInstructions.includes(q), `${path} 缺 ${q}`);
+    }
+  }
+  const s = parseCharacterCard(readJson('../examples/cards/s-mama.json'));
+  assert.ok(s.mesExample.includes('碰都没碰到就想射'));
+  const m = parseCharacterCard(readJson('../examples/cards/m-mama.json'));
+  assert.ok(m.mesExample.includes('先抱抱妈妈'));
+});
+
+test('model list: 解析 OpenAI 格式、手动与当前合并去重', () => {
+  assert.deepEqual(
+    parseModelList({ data: [{ id: 'pg-a' }, { id: 'pg-b' }, { id: 'pg-a' }, {}] }),
+    ['pg-a', 'pg-b'],
+  );
+  assert.deepEqual(parseModelList(['x', 'y']), ['x', 'y']);
+  assert.deepEqual(parseModelList(null), []);
+  assert.deepEqual(mergeModelOptions(['pg-a'], '手动模型', 'pg-a'), ['pg-a', '手动模型']);
+  assert.deepEqual(mergeModelOptions([], '', '当前模型'), ['当前模型']);
+  assert.equal(normalizeBase('https://gcli.ggchan.dev'), 'https://gcli.ggchan.dev/v1');
+  assert.equal(normalizeBase('https://gcli.ggchan.dev/v1/'), 'https://gcli.ggchan.dev/v1');
+});
+
+test('models proxy + chat 模型覆盖: 假上游验证', async () => {
+  const seen = [];
+  const upstream = createHttpServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      seen.push({ url: req.url, auth: req.headers.authorization, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/v1/models') {
+        res.end(JSON.stringify({ data: [{ id: '假流式-pg-a' }, { id: 'pg-b' }] }));
+      } else {
+        res.end(JSON.stringify({ choices: [{ message: { content: '在的' } }] }));
+      }
+    });
+  });
+  await new Promise(r => upstream.listen(0, r));
+  const upPort = upstream.address().port;
+  // base_url without /v1 on purpose (GG公益站 style).
+  const server = createServer({ config: { base_url: `http://127.0.0.1:${upPort}`, api_key: 'test-key', model: 'pg-b' } });
+  await new Promise(r => server.listen(0, r));
+  const port = server.address().port;
+  try {
+    const models = await (await fetch(`http://127.0.0.1:${port}/api/models`)).json();
+    assert.deepEqual(models.models, ['假流式-pg-a', 'pg-b']);
+    assert.equal(models.current, 'pg-b');
+    const chat = await (await fetch(`http://127.0.0.1:${port}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], model: '假流式-pg-a' }),
+    })).json();
+    assert.equal(chat.content, '在的');
+    assert.equal(JSON.parse(seen.at(-1).body).model, '假流式-pg-a');
+    assert.equal(seen.at(-1).url, '/v1/chat/completions');
+    assert.equal(seen[0].auth, 'Bearer test-key');
+  } finally {
+    server.close();
+    upstream.close();
+  }
+});

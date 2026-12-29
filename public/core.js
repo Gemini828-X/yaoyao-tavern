@@ -202,6 +202,7 @@ export function assemblePrompt({
   wordBand = null,
   saoLevel = 0,
   vars = {},
+  summary = '',
 } = {}) {
   if (!card) throw new Error('card is required');
   const ctx = { charName: card.name, userName, vars };
@@ -230,6 +231,9 @@ export function assemblePrompt({
 
   const messages = [];
   if (systemParts.length) messages.push({ role: 'system', content: systemParts.join('\n\n') });
+  if (summary && String(summary).trim()) {
+    messages.push({ role: 'system', content: `【前情摘要】${processMacros(String(summary).trim(), ctx)}` });
+  }
   for (const m of history.slice(-historyLimit)) {
     messages.push({ role: m.role, content: processMacros(m.content, ctx) });
   }
@@ -241,7 +245,7 @@ export function assemblePrompt({
   if (!innerVoice && !narration) post.push('纯对话：只写她说出口的话，不写旁白和心理描写。');
   if (wordBand) post.push(`字数控制：每条回复${wordBand}字，一句一个意思，超了自己砍。`);
   if (SAO_LEVELS[saoLevel]) post.push(SAO_LEVELS[saoLevel]);
-  post.push('后置自检：叫对人了吗？谁占上风对吗？当前剧情走到哪一步，不跳步。结尾不发句号。');
+  post.push('后置自检：叫对人了吗？谁占上风对吗？状态四问——现在在哪、他什么姿势离我多远、碰到哪一步了、上一句刚发生了什么；从上一句末尾状态接着走，一次只推一步，他跳步就拉回当前步。结尾不发句号。');
   messages.push({ role: 'system', content: post.join('\n') });
 
   return { messages, vars };
@@ -491,6 +495,102 @@ export function applyRegexScripts(text, scripts, placement = REGEX_PLACEMENT_AI_
     try { re = compileFindRegex(s.findRegex); } catch { continue; }
     const replacement = String(s.replaceString ?? '').replace(/\{\{match\}\}/gi, '$$&');
     out = out.replace(re, replacement);
+  }
+  return out;
+}
+
+// ---------- Context summary (old history -> summary in assembly) ----------
+// coveredCount = how many leading history messages the summary already covers.
+// planSummary decides whether the uncovered tail is over threshold and which
+// slice to fold into the summary next, always keeping the recent tail verbatim.
+export function historyTokens(history) {
+  return (history || []).reduce((n, m) => n + estimateTokens(m?.content || ''), 0);
+}
+
+export function planSummary(history, {
+  coveredCount = 0,
+  thresholdTokens = 6000,
+  keepRecent = 12,
+} = {}) {
+  const list = history || [];
+  const covered = Math.min(Math.max(0, coveredCount), list.length);
+  const uncovered = list.slice(covered);
+  const tokens = historyTokens(uncovered);
+  const foldCount = Math.max(0, uncovered.length - keepRecent);
+  return {
+    needed: tokens > thresholdTokens && foldCount > 0,
+    tokens,
+    coveredCount: covered,
+    toSummarize: uncovered.slice(0, foldCount),
+    newCoveredCount: covered + foldCount,
+    keep: uncovered.slice(foldCount),
+  };
+}
+
+export function buildSummaryPrompt({ cardName = '她', userName = '阿潇', previousSummary = '', messages = [] } = {}) {
+  const lines = (messages || [])
+    .map(m => `${m.role === 'user' ? userName : cardName}：${m.content}`)
+    .join('\n');
+  const prev = previousSummary?.trim()
+    ? `已有前情摘要：\n${previousSummary.trim()}\n\n`
+    : '';
+  return [{
+    role: 'system',
+    content: '你是剧情摘要员。把下面的对话压成一段前情摘要，只记事实：发生了什么、现在在哪、姿势和距离、碰到哪一步、情绪和约定、称呼与谁占上风。不要续写剧情，不要加新情节，不要点评。300字以内。',
+  }, {
+    role: 'user',
+    content: `${prev}需要并入摘要的对话：\n${lines}\n\n输出更新后的完整前情摘要一段。`,
+  }];
+}
+
+export function summaryStorageKey(cardName) {
+  return `yaoyao-tavern-summary:${cardName || 'default'}`;
+}
+
+export function loadSummary(storage, cardName) {
+  try {
+    const raw = storage?.getItem(summaryStorageKey(cardName));
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed.text === 'string') {
+      return { text: parsed.text, coveredCount: Math.max(0, Number(parsed.coveredCount) || 0) };
+    }
+  } catch { /* corrupt -> fresh */ }
+  return { text: '', coveredCount: 0 };
+}
+
+export function saveSummary(storage, cardName, summary) {
+  try {
+    storage?.setItem(summaryStorageKey(cardName), JSON.stringify({
+      text: summary?.text || '',
+      coveredCount: Math.max(0, Number(summary?.coveredCount) || 0),
+    }));
+  } catch { /* non-fatal */ }
+}
+
+export function clearSummary(storage, cardName) {
+  try { storage?.removeItem(summaryStorageKey(cardName)); } catch { /* non-fatal */ }
+  return { text: '', coveredCount: 0 };
+}
+
+// ---------- Model list (multi-model switching) ----------
+// Accepts OpenAI-style {data:[{id}]}, plain arrays of strings/objects.
+export function parseModelList(json) {
+  const raw = Array.isArray(json) ? json : (Array.isArray(json?.data) ? json.data : []);
+  const ids = [];
+  for (const item of raw) {
+    const id = typeof item === 'string' ? item : item?.id;
+    if (id && !ids.includes(String(id))) ids.push(String(id));
+  }
+  return ids;
+}
+
+// Fetched list + manual entry + current selection, deduped, current kept
+// even if the provider no longer lists it.
+export function mergeModelOptions(fetched = [], manual = '', current = '') {
+  const out = [];
+  for (const id of [...(fetched || []), manual, current]) {
+    const v = String(id || '').trim();
+    if (v && !out.includes(v)) out.push(v);
   }
   return out;
 }

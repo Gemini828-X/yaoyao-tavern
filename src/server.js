@@ -43,6 +43,13 @@ function mockReply(messages) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// Accept base_url with or without the /v1 suffix (GG公益站首帖填的是无 /v1 版).
+export function normalizeBase(baseUrl) {
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return '';
+  return base.endsWith('/v1') ? base : `${base}/v1`;
+}
+
 function sseHeaders(res) {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -94,24 +101,44 @@ export function createServer(options = {}) {
         return sendJson(res, 200, { ok: true, has_key: !!cfg.api_key });
       }
 
+      if (url.pathname === '/api/models' && req.method === 'GET') {
+        const cfg = await getConfig();
+        if (!cfg.api_key || !cfg.base_url) {
+          return sendJson(res, 200, { models: [], mock: true, current: cfg.model || '' });
+        }
+        const upstream = await fetch(`${normalizeBase(cfg.base_url)}/models`, {
+          headers: { authorization: `Bearer ${cfg.api_key}` },
+        });
+        if (!upstream.ok) {
+          const data = await upstream.json().catch(() => ({}));
+          return sendJson(res, 502, { error: `upstream ${upstream.status}`, detail: data?.error?.message || '' });
+        }
+        const data = await upstream.json().catch(() => ({}));
+        const models = (Array.isArray(data?.data) ? data.data : [])
+          .map(m => (typeof m === 'string' ? m : m?.id)).filter(Boolean);
+        return sendJson(res, 200, { models, mock: false, current: cfg.model || '' });
+      }
+
       if (url.pathname === '/api/chat' && req.method === 'POST') {
         const body = JSON.parse(await readBody(req) || '{}');
         const messages = Array.isArray(body.messages) ? body.messages : [];
         const cfg = await getConfig();
         const wantStream = body.stream === true;
-        if (body.mock || !cfg.api_key || !cfg.base_url || !cfg.model) {
+        // Per-request model override: switching models in the UI takes
+        // effect on the very next message, no config save round-trip needed.
+        const model = String(body.model || '').trim() || cfg.model;
+        if (body.mock || !cfg.api_key || !cfg.base_url || !model) {
           if (wantStream) return streamMock(res, messages, body.mockDelayMs ?? 15);
           return sendJson(res, 200, { content: mockReply(messages), mock: true });
         }
-        const base = cfg.base_url.replace(/\/+$/, '');
-        const upstream = await fetch(`${base}/chat/completions`, {
+        const upstream = await fetch(`${normalizeBase(cfg.base_url)}/chat/completions`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
             authorization: `Bearer ${cfg.api_key}`,
           },
           body: JSON.stringify({
-            model: cfg.model,
+            model,
             messages,
             temperature: body.temperature ?? 1,
             max_tokens: body.max_tokens ?? 1024,

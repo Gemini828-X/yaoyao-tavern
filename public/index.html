@@ -18,7 +18,12 @@
   <h2>模型配置（只存本地后端）</h2>
   <label>base_url <input id="cfgBase" placeholder="https://api.example.com/v1"></label>
   <label>api_key <input id="cfgKey" type="password" placeholder="留空表示不修改"></label>
-  <label>model <input id="cfgModel" placeholder="模型名"></label>
+  <label>model（手动填） <input id="cfgModel" placeholder="模型名"></label>
+  <label>模型切换
+    <select id="modelSelect" aria-label="模型切换"></select>
+  </label>
+  <button id="fetchModelsBtn" type="button">拉取模型列表</button>
+  <span id="modelStatus"></span>
   <label class="row"><input id="mockToggle" type="checkbox" checked> mock 模式（不花钱演示）</label>
   <button id="cfgSave" type="button">保存配置</button>
   <span id="cfgStatus"></span>
@@ -60,6 +65,9 @@
       <option value="3">三档骚到底</option>
     </select>
   </label>
+  <label class="row"><input id="summaryToggle" type="checkbox" checked> 上下文摘要（历史超阈值自动摘要旧消息）</label>
+  <label>摘要阈值 tokens <input id="summaryThreshold" type="number" value="6000" min="500" step="500"></label>
+  <span id="summaryStatus"></span>
   <button id="previewBtn" type="button">拼装预览</button>
   <pre id="preview" hidden></pre>
 </section>
