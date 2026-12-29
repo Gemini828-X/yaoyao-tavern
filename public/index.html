@@ -33,7 +33,23 @@
   <label>世界书 JSON <input id="worldFile" type="file" accept=".json"></label>
   <label>角色卡 JSON/PNG <input id="cardFile" type="file" accept=".json,.png"></label>
   <button id="exportCardBtn" type="button">导出当前角色卡 JSON（V2）</button>
+  <button id="exportPresetBtn" type="button">导出预设 JSON（SillyTavern 格式）</button>
   <div id="presetEntries"></div>
+
+  <h2>历史分支</h2>
+  <div id="branchList"></div>
+
+  <h2>角色卡编辑</h2>
+  <div id="cardEditor">
+    <label>名称 <input id="cardName"></label>
+    <label>描述 <textarea id="cardDescription" rows="3"></textarea></label>
+    <label>性格 <textarea id="cardPersonality" rows="2"></textarea></label>
+    <label>开场白 <textarea id="cardFirstMes" rows="2"></textarea></label>
+    <label>系统提示 <textarea id="cardSystemPrompt" rows="3"></textarea></label>
+    <label>后置指令 <textarea id="cardPostHistory" rows="3"></textarea></label>
+    <button id="cardSaveBtn" type="button">保存角色卡（即时生效）</button>
+    <span id="cardEditStatus"></span>
+  </div>
 
   <h2>世界书编辑</h2>
   <div id="worldEditor"></div>

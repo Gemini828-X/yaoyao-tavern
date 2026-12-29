@@ -594,3 +594,133 @@ export function mergeModelOptions(fetched = [], manual = '', current = '') {
   }
   return out;
 }
+
+// ---------- History branches (fork at any message) ----------
+// A branch: {id, name, cardName, history, summary, vars, parentId, forkIndex, createdAt}
+let branchSeq = 0;
+export function createBranch({ name = '主线', cardName = '', history = [], summary = null, vars = {}, parentId = null, forkIndex = null } = {}) {
+  return {
+    id: `branch-${Date.now()}-${branchSeq++}`,
+    name, cardName,
+    history: structuredClone(history),
+    summary: summary ? { ...summary } : { text: '', coveredCount: 0 },
+    vars: { ...vars },
+    parentId, forkIndex,
+    createdAt: Date.now(),
+  };
+}
+
+// Fork a new branch from source branch, keeping messages up to index inclusive.
+export function forkBranch(branches, sourceId, index, name) {
+  const list = [...(branches || [])];
+  const source = list.find(b => b.id === sourceId);
+  if (!source) throw new Error('source branch not found');
+  const at = Math.min(Math.max(0, index), source.history.length - 1);
+  const branch = createBranch({
+    name: name || `分支${list.length}（自${source.name}第${at + 1}条）`,
+    cardName: source.cardName,
+    history: source.history.slice(0, at + 1),
+    summary: {
+      text: source.summary?.text || '',
+      coveredCount: Math.min(source.summary?.coveredCount || 0, at + 1),
+    },
+    vars: source.vars,
+    parentId: source.id,
+    forkIndex: at,
+  });
+  return { branches: [...list, branch], branch };
+}
+
+// Delete a branch; the last remaining branch cannot be deleted.
+// Returns {branches, activeId} with active fixed up if it was deleted.
+export function deleteBranch(branches, id, activeId) {
+  const list = branches || [];
+  if (list.length <= 1) return { branches: list, activeId, deleted: false };
+  const next = list.filter(b => b.id !== id);
+  if (next.length === list.length) return { branches: list, activeId, deleted: false };
+  return {
+    branches: next,
+    activeId: activeId === id ? next[0].id : activeId,
+    deleted: true,
+  };
+}
+
+export function branchesStorageKey(cardName) {
+  return `yaoyao-tavern-branches:${cardName || 'default'}`;
+}
+
+export function loadBranches(storage, cardName) {
+  try {
+    const raw = storage?.getItem(branchesStorageKey(cardName));
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && Array.isArray(parsed.branches) && parsed.branches.length) {
+      const branches = parsed.branches.filter(b => b && Array.isArray(b.history));
+      if (branches.length) {
+        const activeId = branches.some(b => b.id === parsed.activeId) ? parsed.activeId : branches[0].id;
+        return { branches, activeId };
+      }
+    }
+  } catch { /* corrupt -> fresh */ }
+  return null;
+}
+
+export function saveBranches(storage, cardName, branches, activeId) {
+  try {
+    storage?.setItem(branchesStorageKey(cardName), JSON.stringify({ branches, activeId }));
+  } catch { /* quota: non-fatal */ }
+}
+
+// ---------- Character card editor ----------
+export const CARD_EDITABLE_FIELDS = ['name', 'description', 'personality', 'firstMes', 'systemPrompt', 'postHistoryInstructions'];
+
+// Apply editor patch; only editable fields, strings trimmed for name.
+// Returns a new card object (original untouched).
+export function updateCard(card, patch = {}) {
+  const next = { ...card };
+  for (const field of CARD_EDITABLE_FIELDS) {
+    if (patch[field] !== undefined) next[field] = String(patch[field] ?? '');
+  }
+  next.name = next.name.trim() || card.name || 'Unnamed';
+  return next;
+}
+
+// ---------- Preset editor + SillyTavern export ----------
+export function movePresetEntry(entries, index, dir) {
+  const list = [...(entries || [])];
+  const target = index + (dir < 0 ? -1 : 1);
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length) return list;
+  [list[index], list[target]] = [list[target], list[index]];
+  return list;
+}
+
+export function updatePresetEntry(entries, index, patch = {}) {
+  const list = [...(entries || [])];
+  if (index < 0 || index >= list.length) return list;
+  const next = { ...list[index] };
+  if (patch.enabled !== undefined) next.enabled = !!patch.enabled;
+  if (patch.content !== undefined) next.content = String(patch.content ?? '');
+  if (patch.name !== undefined) next.name = String(patch.name ?? '') || next.name;
+  list[index] = next;
+  return list;
+}
+
+// SillyTavern preset format; parsePreset(exportPreset(p)) round-trips
+// entry order, enabled flags and content.
+export function exportPreset(preset) {
+  const entries = preset?.entries || [];
+  return {
+    ...(preset?.params || {}),
+    prompts: entries.map(e => ({
+      identifier: e.identifier,
+      name: e.name,
+      role: e.role || 'system',
+      content: e.content || '',
+      marker: !!e.marker,
+      injection_depth: e.injectionDepth ?? 4,
+    })),
+    prompt_order: [{
+      character_id: 100000,
+      order: entries.map(e => ({ identifier: e.identifier, enabled: e.enabled !== false })),
+    }],
+  };
+}

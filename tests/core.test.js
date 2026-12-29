@@ -4,6 +4,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import {
   parsePreset, parseWorldBook, parseCharacterCard, parsePngCard,
   triggerWorldBook, processMacros, assemblePrompt,
+  createBranch, forkBranch, deleteBranch, loadBranches, saveBranches,
+  updateCard, movePresetEntry, updatePresetEntry, exportPreset,
 } from '../public/core.js';
 import { createServer } from '../src/server.js';
 
@@ -499,4 +501,76 @@ test('models proxy + chat 模型覆盖: 假上游验证', async () => {
     server.close();
     upstream.close();
   }
+});
+
+// ---------- 第四批：分支 / 角色卡编辑 / 预设编辑 ----------
+test('branch fork: 任意消息处分叉，历史截断且深拷贝，摘要覆盖钳制', () => {
+  const main = createBranch({
+    name: '主线', cardName: 'S',
+    history: [{ role: 'assistant', content: 'a' }, { role: 'user', content: 'b' }, { role: 'assistant', content: 'c' }],
+    summary: { text: 's', coveredCount: 3 }, vars: { x: '1' },
+  });
+  const { branches, branch } = forkBranch([main], main.id, 1);
+  assert.equal(branches.length, 2);
+  assert.deepEqual(branch.history.map(m => m.content), ['a', 'b']);
+  assert.equal(branch.summary.coveredCount, 2);
+  assert.equal(branch.parentId, main.id);
+  branch.history[0].content = '改';
+  assert.equal(main.history[0].content, 'a');
+});
+
+test('branch delete: 删当前切回剩余，最后一条不删', () => {
+  const a = createBranch({ name: 'A' });
+  const b = createBranch({ name: 'B' });
+  const r1 = deleteBranch([a, b], b.id, b.id);
+  assert.equal(r1.deleted, true);
+  assert.equal(r1.activeId, a.id);
+  const r2 = deleteBranch([a], a.id, a.id);
+  assert.equal(r2.deleted, false);
+  assert.equal(r2.branches.length, 1);
+});
+
+test('branch storage: 按卡持久化往返，坏数据降级 null', () => {
+  const store = new Map();
+  const storage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: k => store.delete(k),
+  };
+  const main = createBranch({ name: '主线', cardName: 'S', history: [{ role: 'user', content: 'hi' }] });
+  saveBranches(storage, 'S', [main], main.id);
+  const loaded = loadBranches(storage, 'S');
+  assert.equal(loaded.activeId, main.id);
+  assert.equal(loaded.branches[0].history[0].content, 'hi');
+  assert.equal(loadBranches(storage, '别的卡'), null);
+  store.set('yaoyao-tavern-branches:S', '{坏');
+  assert.equal(loadBranches(storage, 'S'), null);
+});
+
+test('card editor: updateCard 只改可编辑字段，空名回退，导出带新值', () => {
+  const card = { name: '旧名', description: 'd', personality: 'p', firstMes: 'f', systemPrompt: 'sp', postHistoryInstructions: 'ph', scenario: 'sc' };
+  const next = updateCard(card, { name: ' 新名 ', description: 'd2', scenario: '不许改' });
+  assert.equal(next.name, '新名');
+  assert.equal(next.description, 'd2');
+  assert.equal(next.scenario, 'sc');
+  assert.equal(card.name, '旧名');
+  assert.equal(updateCard(card, { name: '  ' }).name, '旧名');
+  const exported = exportCharacterCard(next);
+  assert.equal(exported.data.name, '新名');
+  assert.equal(exported.data.first_mes, 'f');
+});
+
+test('preset editor: 上下移边界、开关内容编辑、导出往返', () => {
+  const preset = parsePreset(readJson('../examples/preset.json'));
+  const moved = movePresetEntry(preset.entries, 0, 1);
+  assert.equal(moved[1].identifier, preset.entries[0].identifier);
+  assert.deepEqual(movePresetEntry(preset.entries, 0, -1), preset.entries);
+  const edited = updatePresetEntry(moved, 0, { enabled: false, content: '新内容' });
+  assert.equal(edited[0].enabled, false);
+  assert.equal(edited[0].content, '新内容');
+  const round = parsePreset(exportPreset({ entries: edited, params: preset.params }));
+  assert.deepEqual(round.entries.map(e => e.identifier), edited.map(e => e.identifier));
+  assert.deepEqual(round.entries.map(e => e.enabled), edited.map(e => e.enabled));
+  assert.equal(round.entries[0].content, '新内容');
+  assert.equal(round.params.temperature, preset.params.temperature);
 });

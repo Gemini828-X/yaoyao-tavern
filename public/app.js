@@ -8,6 +8,8 @@ import {
   parseRegexScripts, applyRegexScripts,
   planSummary, buildSummaryPrompt, loadSummary, saveSummary, clearSummary,
   parseModelList, mergeModelOptions,
+  createBranch, forkBranch, deleteBranch, loadBranches, saveBranches,
+  updateCard, movePresetEntry, updatePresetEntry, exportPreset,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -21,6 +23,8 @@ const state = {
   regexScripts: [],
   summary: { text: '', coveredCount: 0 },
   models: [],
+  branches: [],
+  activeBranchId: null,
   busy: false,
 };
 
@@ -33,10 +37,96 @@ function displayContent(m) {
   return applyRegexScripts(m.content, state.regexScripts);
 }
 
+function activeBranch() {
+  return state.branches.find(b => b.id === state.activeBranchId) || null;
+}
+
+function syncActiveBranch() {
+  const branch = activeBranch();
+  if (!branch) return;
+  branch.history = state.history;
+  branch.summary = { ...state.summary };
+  branch.vars = { ...state.vars };
+}
+
 function saveHistory() {
+  syncActiveBranch();
+  if (state.card) saveBranches(localStorage, state.card.name, state.branches, state.activeBranchId);
   localStorage.setItem('yaoyao-tavern-history', JSON.stringify({
     cardName: state.card?.name, history: state.history,
   }));
+}
+
+function activateBranch(id) {
+  const branch = state.branches.find(b => b.id === id);
+  if (!branch) return;
+  state.activeBranchId = branch.id;
+  state.history = branch.history.map(normalizeMessage);
+  branch.history = state.history;
+  state.summary = branch.summary ? { ...branch.summary } : { text: '', coveredCount: 0 };
+  state.vars = { ...(branch.vars || {}) };
+  renderSummaryStatus();
+  saveHistory();
+  renderBranchList();
+  render();
+}
+
+// Load this card's branches; migrate legacy single history / greeting into 主线.
+function ensureBranches() {
+  const saved = loadBranches(localStorage, state.card.name);
+  if (saved) {
+    state.branches = saved.branches;
+    activateBranch(saved.activeId);
+    return;
+  }
+  let history = state.card.firstMes ? [makeAssistantMessage(state.card.firstMes)] : [];
+  try {
+    const legacy = JSON.parse(localStorage.getItem('yaoyao-tavern-history') || 'null');
+    if (legacy?.history?.length && legacy.cardName === state.card.name) history = legacy.history;
+  } catch { /* fresh */ }
+  const main = createBranch({
+    name: '主线', cardName: state.card.name, history,
+    summary: state.summary, vars: state.vars,
+  });
+  state.branches = [main];
+  activateBranch(main.id);
+}
+
+function forkAt(index) {
+  if (state.busy) return;
+  syncActiveBranch();
+  const result = forkBranch(state.branches, state.activeBranchId, index);
+  state.branches = result.branches;
+  activateBranch(result.branch.id);
+}
+
+function renderBranchList() {
+  const box = $('branchList');
+  if (!box) return;
+  box.innerHTML = '';
+  state.branches.forEach(branch => {
+    const row = document.createElement('div');
+    const label = document.createElement('span');
+    label.textContent = `${branch.id === state.activeBranchId ? '● ' : ''}${branch.name}（${branch.history.length}条）`;
+    const use = document.createElement('button');
+    use.type = 'button'; use.textContent = '切换';
+    use.disabled = state.busy || branch.id === state.activeBranchId;
+    use.addEventListener('click', () => { syncActiveBranch(); activateBranch(branch.id); });
+    const del = document.createElement('button');
+    del.type = 'button'; del.textContent = '删除';
+    del.disabled = state.busy || state.branches.length <= 1;
+    del.addEventListener('click', () => {
+      const result = deleteBranch(state.branches, branch.id, state.activeBranchId);
+      if (!result.deleted) return;
+      state.branches = result.branches;
+      activateBranch(result.activeId);
+    });
+    row.append(label, use, del);
+    box.append(row);
+  });
+  const hint = document.createElement('div');
+  hint.textContent = '每条消息下点「从此分叉」开新分支，分支各自保存历史/摘要/变量。';
+  box.append(hint);
 }
 
 function render() {
@@ -52,6 +142,14 @@ function render() {
     const body = document.createElement('div');
     body.textContent = displayContent(m);
     div.append(who, body);
+    const forkBar = document.createElement('div');
+    forkBar.className = 'msg-actions';
+    const fork = document.createElement('button');
+    fork.type = 'button'; fork.textContent = '从此分叉';
+    fork.disabled = state.busy;
+    fork.addEventListener('click', () => forkAt(i));
+    forkBar.append(fork);
+    div.append(forkBar);
     // Reroll + version switch only on the last assistant message.
     if (i === state.history.length - 1 && canReroll(state.history)) {
       const bar = document.createElement('div');
@@ -89,6 +187,7 @@ function restart() {
     ? [makeAssistantMessage(state.card.firstMes)]
     : [];
   saveHistory();
+  renderBranchList();
   render();
 }
 
@@ -178,28 +277,52 @@ async function loadBuiltin() {
   renderSummaryStatus();
   loadRegexScripts();
 
-  try {
-    const saved = JSON.parse(localStorage.getItem('yaoyao-tavern-history') || 'null');
-    if (saved?.history?.length && saved.cardName === state.card.name) {
-      state.history = saved.history;
-      render();
-      return;
-    }
-  } catch { /* fresh start */ }
-  restart();
+  applyCardEdits();
+  fillCardEditor();
+  ensureBranches();
 }
 
 function renderPresetEntries() {
   const box = $('presetEntries');
-  box.innerHTML = '<h3>预设条目</h3>';
+  box.innerHTML = '<h3>预设条目（开关/顺序/内容即时生效）</h3>';
   if (!state.preset) return;
   state.preset.entries.forEach((e, i) => {
-    const label = document.createElement('label');
+    const wrap = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = `${i + 1}. ${e.name}（${e.content.length}字）`;
+    wrap.append(legend);
+    const row = document.createElement('label');
+    row.className = 'row';
     const cb = document.createElement('input');
     cb.type = 'checkbox'; cb.checked = e.enabled;
-    cb.addEventListener('change', () => { state.preset.entries[i].enabled = cb.checked; });
-    label.append(cb, document.createTextNode(`${e.name}（${e.content.length}字）`));
-    box.append(label);
+    cb.addEventListener('change', () => {
+      state.preset.entries = updatePresetEntry(state.preset.entries, i, { enabled: cb.checked });
+      refreshPreviewIfOpen();
+    });
+    row.append(cb, document.createTextNode('启用'));
+    const up = document.createElement('button');
+    up.type = 'button'; up.textContent = '上移'; up.disabled = i === 0;
+    up.addEventListener('click', () => {
+      state.preset.entries = movePresetEntry(state.preset.entries, i, -1);
+      renderPresetEntries(); refreshPreviewIfOpen();
+    });
+    const down = document.createElement('button');
+    down.type = 'button'; down.textContent = '下移';
+    down.disabled = i === state.preset.entries.length - 1;
+    down.addEventListener('click', () => {
+      state.preset.entries = movePresetEntry(state.preset.entries, i, 1);
+      renderPresetEntries(); refreshPreviewIfOpen();
+    });
+    wrap.append(row, up, down);
+    const content = document.createElement('textarea');
+    content.rows = 3; content.value = e.content;
+    content.addEventListener('change', () => {
+      state.preset.entries = updatePresetEntry(state.preset.entries, i, { content: content.value });
+      legend.textContent = `${i + 1}. ${e.name}（${content.value.length}字）`;
+      refreshPreviewIfOpen();
+    });
+    wrap.append(content);
+    box.append(wrap);
   });
 }
 
@@ -208,11 +331,13 @@ async function readJsonFile(file) {
 }
 
 $('cardSelect').addEventListener('change', e => {
+  saveHistory();
   state.card = state.cards[Number(e.target.value)];
   state.vars = loadVars(localStorage, state.card.name);
   state.summary = loadSummary(localStorage, state.card.name);
   renderSummaryStatus();
-  restart();
+  fillCardEditor();
+  ensureBranches();
 });
 $('restartBtn').addEventListener('click', restart);
 $('settingsBtn').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
@@ -244,7 +369,8 @@ $('cardFile').addEventListener('change', async e => {
   state.vars = loadVars(localStorage, state.card.name);
   state.summary = loadSummary(localStorage, state.card.name);
   renderSummaryStatus();
-  restart();
+  fillCardEditor();
+  ensureBranches();
 });
 
 $('cfgSave').addEventListener('click', async () => {
@@ -575,5 +701,71 @@ fetch('/api/config').then(r => r.json()).then(cfg => {
   if (cfg.model) $('modelStatus').textContent = `当前模型：${cfg.model}`;
   if (cfg.has_key) $('cfgStatus').textContent = '后端已有 key';
 }).catch(() => {});
+
+// ---------- Character card editor ----------
+function fillCardEditor() {
+  if (!state.card || !$('cardName')) return;
+  $('cardName').value = state.card.name;
+  $('cardDescription').value = state.card.description;
+  $('cardPersonality').value = state.card.personality;
+  $('cardFirstMes').value = state.card.firstMes;
+  $('cardSystemPrompt').value = state.card.systemPrompt;
+  $('cardPostHistory').value = state.card.postHistoryInstructions;
+}
+
+// Edits persist locally keyed by the card's pre-edit name, reapplied on load.
+function persistCardEdit(originalName) {
+  try {
+    const edits = JSON.parse(localStorage.getItem('yaoyao-tavern-card-edits') || '{}');
+    edits[originalName] = exportCharacterCard(state.card).data;
+    localStorage.setItem('yaoyao-tavern-card-edits', JSON.stringify(edits));
+  } catch { /* non-fatal */ }
+}
+
+function applyCardEdits() {
+  try {
+    const edits = JSON.parse(localStorage.getItem('yaoyao-tavern-card-edits') || '{}');
+    state.cards = state.cards.map(card => edits[card.name]
+      ? updateCard(card, {
+          name: edits[card.name].name,
+          description: edits[card.name].description,
+          personality: edits[card.name].personality,
+          firstMes: edits[card.name].first_mes,
+          systemPrompt: edits[card.name].system_prompt,
+          postHistoryInstructions: edits[card.name].post_history_instructions,
+        })
+      : card);
+    const sel = $('cardSelect');
+    [...sel.options].forEach((opt, i) => { if (state.cards[i]) opt.textContent = state.cards[i].name; });
+    if (state.card) state.card = state.cards[Number(sel.value) || 0] || state.card;
+  } catch { /* fresh */ }
+}
+
+$('cardSaveBtn')?.addEventListener('click', () => {
+  if (!state.card) return;
+  const originalName = state.card.name;
+  const idx = state.cards.indexOf(state.card);
+  state.card = updateCard(state.card, {
+    name: $('cardName').value,
+    description: $('cardDescription').value,
+    personality: $('cardPersonality').value,
+    firstMes: $('cardFirstMes').value,
+    systemPrompt: $('cardSystemPrompt').value,
+    postHistoryInstructions: $('cardPostHistory').value,
+  });
+  if (idx >= 0) {
+    state.cards[idx] = state.card;
+    $('cardSelect').options[idx].textContent = state.card.name;
+  }
+  persistCardEdit(originalName);
+  $('cardEditStatus').textContent = '已保存，即时生效（开场白下次重新开场用）';
+  refreshPreviewIfOpen();
+  render();
+});
+
+$('exportPresetBtn')?.addEventListener('click', () => {
+  if (!state.preset) return;
+  downloadJson('preset.json', exportPreset(state.preset));
+});
 
 loadBuiltin();
