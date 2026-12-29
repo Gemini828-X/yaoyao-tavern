@@ -117,16 +117,24 @@ function renderBranchList() {
     use.type = 'button'; use.textContent = '切换';
     use.disabled = state.busy || branch.id === state.activeBranchId;
     use.addEventListener('click', () => { syncActiveBranch(); activateBranch(branch.id); });
+    const rename = document.createElement('button');
+    rename.type = 'button'; rename.textContent = '改名';
+    rename.addEventListener('click', () => {
+      const name = prompt('分支新名字', branch.name);
+      if (!name || !name.trim()) return;
+      branch.name = name.trim(); renderBranchList();
+    });
     const del = document.createElement('button');
     del.type = 'button'; del.textContent = '删除';
     del.disabled = state.busy || state.branches.length <= 1;
     del.addEventListener('click', () => {
+      if (!confirm(`删除分支「${branch.name}」？删了找不回来`)) return;
       const result = deleteBranch(state.branches, branch.id, state.activeBranchId);
       if (!result.deleted) return;
       state.branches = result.branches;
       activateBranch(result.activeId);
     });
-    row.append(label, use, del);
+    row.className='branch-row'; row.append(label, use, rename, del);
     box.append(row);
   });
   const hint = document.createElement('div');
@@ -346,7 +354,21 @@ $('cardSelect').addEventListener('change', e => {
   ensureBranches();
 });
 $('restartBtn').addEventListener('click', restart);
-$('settingsBtn').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
+function openPanel(name) {
+  const settings = $('settings');
+  settings.hidden = false;
+  $('settingsBtn').setAttribute('aria-expanded', 'true');
+  document.querySelectorAll('#panelNav button').forEach((b) => b.classList.toggle('active', b.dataset.panel === name));
+  const target = document.getElementById(`panel-${name}`) || $('panel-api');
+  target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  target.focus({ preventScroll: true });
+}
+$('settingsBtn').addEventListener('click', () => {
+  const settings = $('settings');
+  settings.hidden = !settings.hidden;
+  $('settingsBtn').setAttribute('aria-expanded', String(!settings.hidden));
+});
+document.querySelectorAll('#panelNav button').forEach((b) => b.addEventListener('click', () => openPanel(b.dataset.panel)));
 
 function applyPreset(json) {
   state.preset = parsePreset(json);
@@ -574,6 +596,13 @@ function renderWorldEditor() {
     check('常驻 constant', entry.constant, v => patch({ constant: v }));
     check('次级键过滤 selective', entry.selective, v => patch({ selective: v }));
     check('启用', entry.enabled, v => patch({ enabled: v }));
+    const rename = document.createElement('button');
+    rename.type = 'button'; rename.textContent = '改名';
+    rename.addEventListener('click', () => {
+      const name = prompt('分支新名字', branch.name);
+      if (!name || !name.trim()) return;
+      branch.name = name.trim(); renderBranchList();
+    });
     const del = document.createElement('button');
     del.type = 'button'; del.textContent = '删除条目';
     del.addEventListener('click', () => {
@@ -886,6 +915,13 @@ function renderQuickEditor() {
     label.addEventListener('change', apply);
     text.addEventListener('change', apply);
     mode.addEventListener('change', apply);
+    const rename = document.createElement('button');
+    rename.type = 'button'; rename.textContent = '改名';
+    rename.addEventListener('click', () => {
+      const name = prompt('分支新名字', branch.name);
+      if (!name || !name.trim()) return;
+      branch.name = name.trim(); renderBranchList();
+    });
     const del = document.createElement('button');
     del.type = 'button'; del.textContent = '删除';
     del.addEventListener('click', () => {
@@ -934,3 +970,17 @@ $('exportChatMdBtn')?.addEventListener('click', () => {
 });
 
 loadBuiltin();
+
+$('cardSearch')?.addEventListener('input', (e) => {
+  const q = e.target.value.trim().toLowerCase();
+  [...$('cardSelect').options].forEach((o) => { o.hidden = !!q && !o.textContent.toLowerCase().includes(q); });
+});
+function refreshConnStatus() {
+  const el = $('connStatus'); if (!el) return;
+  const mock = $('mockToggle')?.checked;
+  const model = $('cfgModel')?.value || $('modelSelect')?.value || '';
+  el.textContent = mock ? '连接状态：mock 演示（不花钱）' : `连接状态：直调模型${model ? ' · ' + model : '（未选模型）'}`;
+  el.classList.toggle('ok', !!mock || !!model);
+}
+['mockToggle','cfgModel','modelSelect'].forEach((id) => $(id)?.addEventListener('change', refreshConnStatus));
+refreshConnStatus();

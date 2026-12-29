@@ -33,3 +33,27 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   #composer { gap: 6px; padding-left: 8px; padding-right: 8px; }
   #sendBtn { min-width: 64px; }
 }
+
+#panelNav { display: flex; gap: 4px; flex-wrap: wrap; }
+#panelNav button { padding: 6px 9px; font-size: 14px; background: transparent; border-color: transparent; }
+#panelNav button:hover, #panelNav button.active { background: #3a2d63; border-color: #6b57a8; }
+#settings h2 { scroll-margin-top: 8px; border-top: 1px solid #3a2d63; padding-top: 14px; }
+#settings h2:focus { outline: none; color: #cdbdff; }
+.msg-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.msg-actions button { padding: 3px 8px; font-size: 12px; opacity: .85; }
+#quickReplies { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 10px; }
+#quickReplies:empty { display: none; }
+@media (max-width: 640px) {
+  #panelNav { order: 3; flex-basis: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+  #panelNav button { white-space: nowrap; }
+  #settings { max-height: 68dvh; }
+}
+
+#cardSearch { width: 110px; }
+.status-badge { display:inline-block; padding:4px 10px; border-radius:999px; background:#3a2d63; font-size:13px; }
+.status-badge.ok { background:#1f4d3a; }
+.branch-row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; padding:6px 0; border-bottom:1px solid #2e2650; }
+.branch-row span { flex:1 1 160px; }
+#cardEditor label, #settings fieldset { margin:8px 0; }
+#cardEditor textarea, #settings fieldset textarea { width:100%; }
+@media (max-width:640px){ #cardSearch{width:92px} .branch-row button{padding:6px 8px} }
